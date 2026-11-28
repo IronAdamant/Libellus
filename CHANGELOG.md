@@ -50,7 +50,9 @@ to the board because the store did not exist yet.
   shows it on your tasks, and lists blocked tasks owned by others with what
   they wait on. Test: `the_brief_shows_what_is_blocked_and_on_what`.
 - `libellus ready [--json]`: one line saying whether the store exists and
-  what it holds. Test: `ready_answers_in_one_line`.
+  what it holds. `ready` means a call will work now with no set-up step, so
+  a missing store (the first write creates it) answers `ready: true` with
+  `state: "missing"`. Test: `ready_answers_in_one_line`.
 - `tools/list` marks `libellus_get`, `libellus_ls`, `libellus_brief` and
   `libellus_board` with `readOnlyHint`. Hints in the brief and the board never
   name a switched-off group, and follow `MEM_HARNESS_TOOL_PREFIX`. Tests:

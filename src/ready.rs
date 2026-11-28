@@ -21,7 +21,7 @@ pub fn run(argv: &[String]) -> i32 {
         }
     }
     let (state, summary) = answer();
-    let ready = state == "ready";
+    let ready = state == "ready" || state == "missing";
     if json {
         let line = Value::obj(vec![
             ("tool", Value::str("libellus")),

@@ -371,7 +371,7 @@ fn ready_answers_in_one_line() {
     let dir = project("r3-ready");
     let v = out_json(&cli(&dir, &["ready", "--json"]));
     assert_eq!(v.get("state").and_then(Value::as_str), Some("missing"));
-    assert_eq!(v.get("ready").and_then(Value::as_bool), Some(false));
+    assert_eq!(v.get("ready").and_then(Value::as_bool), Some(true));
     assert_eq!(
         v.get("summary").and_then(Value::as_str),
         Some("no store; the first write creates it")
