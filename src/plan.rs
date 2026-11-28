@@ -681,10 +681,10 @@ fn run_in(store: &Store, a: &Args) -> Result<Value, String> {
         Some(text) => Some(parse_outline(text)?),
         None => None,
     };
-    let dir = board::board_dir(&store)?;
+    let dir = board::board_dir(store)?;
     fsx::make_private_dir(&dir)?;
     let _lock = store.lock(Locked::Board)?;
-    let current = board::load(&store)?;
+    let current = board::load(store)?;
     let counter = dir.join("seq");
     let last_seq = match crate::seq::read_counter(&counter)? {
         Some(v) => v.max(current.max_seq()),
@@ -703,8 +703,8 @@ fn run_in(store: &Store, a: &Args) -> Result<Value, String> {
     e.finish()
         .map_err(|err| format!("nothing written: {err}"))?;
     let archive = e.closed_projects();
-    let written = save(&store, &mut e, &counter, &archive)?;
-    let html = crate::html::write_page(&store, &e.board);
+    let written = save(store, &mut e, &counter, &archive)?;
+    let html = crate::html::write_page(store, &e.board);
     Ok(reply(&e.report, written, html))
 }
 

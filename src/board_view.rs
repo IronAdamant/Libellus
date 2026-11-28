@@ -81,7 +81,7 @@ pub fn run(a: &Args) -> Result<Value, String> {
         };
     }
     let mut pairs = vec![
-        ("text", Value::String(text)),
+        ("text", Value::String(crate::tool::localize(&text))),
         ("counts", live.counts().to_value()),
         ("shown", Value::uint(keep.len() as u64)),
     ];

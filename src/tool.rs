@@ -47,6 +47,16 @@ pub fn seen(native: &str) -> String {
     }
 }
 
+/// `text` with every `libellus_` tool name written as the agent sees it.
+pub fn localize(text: &str) -> String {
+    match std::env::var("MEM_HARNESS_TOOL_PREFIX") {
+        Ok(prefix) if !prefix.is_empty() => {
+            text.replace("libellus_", &format!("{prefix}libellus_"))
+        }
+        _ => text.to_string(),
+    }
+}
+
 /// When `agent` is required and missing, use `LIBELLUS_AGENT`. A present
 /// value, including an empty one, is left alone. Tools where `agent` is
 /// optional (the all-agent ledger) are not filled.

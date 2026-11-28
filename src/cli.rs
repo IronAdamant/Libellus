@@ -74,9 +74,16 @@ pub fn run(args: &[String], as_mcp: bool) -> i32 {
             eprintln!("error: reading needs --limit NAME and --percent N, for example: libellus reading --limit weekly --percent 87");
             return 2;
         }
-        renamed = std::iter::once("spend".to_string())
+        // A reading belongs to the project, not to an agent; the spend tool
+        // asks for an agent, so give it a placeholder that is ignored.
+        let mut v: Vec<String> = std::iter::once("spend".to_string())
             .chain(args[1..].iter().cloned())
             .collect();
+        if !has("--agent") {
+            v.push("--agent".into());
+            v.push("meter".into());
+        }
+        renamed = v;
         &renamed[..]
     } else {
         args

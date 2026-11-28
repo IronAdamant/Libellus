@@ -293,7 +293,10 @@ pub fn run(a: &Args) -> Result<Value, String> {
             ]),
         ),
         ("truncated".to_string(), Value::Bool(truncated)),
-        ("text".to_string(), Value::String(text)),
+        (
+            "text".to_string(),
+            Value::String(crate::tool::localize(&text)),
+        ),
     ];
     if !spend_watch.is_empty() {
         pairs.push((

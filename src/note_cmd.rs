@@ -54,7 +54,7 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
             a.list("evidence").iter().map(|s| s.to_string()).collect(),
             a.list("tags").iter().map(|s| s.to_string()).collect(),
         )?;
-        let seq = crate::seq::alloc_seqs(&store, agent, 1)?;
+        let seq = crate::seq::alloc_seqs(store, agent, 1)?;
         let (id, status) = write_new(&notes_dir, agent, &new, seq)?;
         return Ok(Value::obj(vec![
             ("id", Value::String(id)),
@@ -87,7 +87,7 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
                 if batch.iter().any(|o: &NewNote| o.id.as_deref() == Some(id)) {
                     return Err(format!("id \"{id}\" appears twice in this batch"));
                 }
-                let path = note::note_path(&store, agent, id)?;
+                let path = note::note_path(store, agent, id)?;
                 if fsx::path_exists_nofollow(&path) {
                     return Err(format!(
                         "note \"{id}\" already exists. Read it with libellus_get, or pass a new id."
@@ -109,7 +109,7 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
             bad.join("; ")
         ));
     }
-    let first = crate::seq::alloc_seqs(&store, agent, batch.len() as u64)?;
+    let first = crate::seq::alloc_seqs(store, agent, batch.len() as u64)?;
     let mut written = Vec::new();
     for (i, new) in batch.iter().enumerate() {
         match write_new(&notes_dir, agent, new, first + i as u64) {

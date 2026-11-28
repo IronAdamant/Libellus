@@ -171,6 +171,17 @@ A note is a fact, not a document: keep the body under about 300 words.
 
 ## 3. Ledger
 
+1.5.0 adds four optional fields to a ledger line: `cache_read`,
+`cache_write` (whole numbers), `context` (the agent's context size at that
+request) and `key` (1 to 128 visible characters, no quote or backslash; a line
+whose key is already in that agent's ledger is not written). They are written
+only when set, so a line typed the 1.4 way is unchanged. `ledger.meta` also
+holds `cache_read` and `cache_write`, read as 0 when absent.
+`libellus spend --stdin` writes many lines under one lock per agent, all or
+nothing. Meter readings are `.libellus/readings.jsonl`, one object per line:
+`{"ts":"2026-11-29T06:28:00Z","limit":"weekly","percent":87}`, under
+`locks/readings.lock`. A board task file may carry `waits_on: <one line>`.
+
 One JSON object per line, appended, never rewritten:
 
 ```json

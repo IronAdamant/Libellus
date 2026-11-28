@@ -8,6 +8,15 @@ use crate::tool::{Args, Kind, Param, Tool};
 
 pub const GROUPS: &[&str] = &["core", "ledger", "board"];
 
+/// Tools that write nothing but their own rebuildable cache. The ledger and
+/// doctor tools can write (archive, fix), so they are not listed.
+pub const READ_ONLY: &[&str] = &[
+    "libellus_get",
+    "libellus_ls",
+    "libellus_brief",
+    "libellus_board",
+];
+
 /// An optional parameter. `doc` is empty for a batch item's fields.
 const fn opt(name: &'static str, kind: Kind, doc: &'static str) -> Param {
     Param {
@@ -211,7 +220,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "libellus_board",
         group: "board",
-        description: "Read the shared task board as a checkbox tree with counts per status. Open tasks only by default.",
+        description: "Read the shared task board: what is waiting, what is running, what is blocked on what. A checkbox tree with counts; open tasks only by default.",
         params: &[
             AGENT,
             opt("owner", Kind::Str, ""),
