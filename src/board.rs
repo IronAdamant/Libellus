@@ -62,6 +62,8 @@ pub struct Task {
     /// An agent, or `children`.
     pub closed_by: Option<String>,
     pub outcome: Option<String>,
+    /// What this task waits on: a task id or a line of text. Added in 1.5.0.
+    pub waits_on: Option<String>,
     pub evidence: Vec<String>,
 }
 
@@ -102,6 +104,7 @@ const KEYS: &[&str] = &[
     "closed",
     "closed_by",
     "outcome",
+    "waits_on",
     "evidence",
 ];
 
@@ -127,6 +130,9 @@ impl Task {
         }
         if let Some(o) = &self.outcome {
             s.push_str(&format!("outcome: {o}\n"));
+        }
+        if let Some(w) = &self.waits_on {
+            s.push_str(&format!("waits_on: {w}\n"));
         }
         if !self.evidence.is_empty() {
             s.push_str(&format!("evidence: [{}]\n", self.evidence.join(", ")));
@@ -239,6 +245,10 @@ impl Task {
         if !is_open(&status) && (closed_at.is_none() || closed_by.is_none()) {
             return Err(format!("status {status} needs closed and closed_by"));
         }
+        let waits_on = get("waits_on").filter(|v| !v.is_empty());
+        if let Some(w) = &waits_on {
+            note::validate_outcome(w).map_err(|e| e.replacen("outcome", "waits_on", 1))?;
+        }
         let outcome = get("outcome").filter(|v| !v.is_empty());
         if let Some(o) = &outcome {
             note::validate_outcome(o)?;
@@ -273,6 +283,7 @@ impl Task {
             closed: closed_at,
             closed_by,
             outcome,
+            waits_on,
             evidence,
         })
     }
@@ -689,6 +700,9 @@ pub fn task_line(t: &Task, caller: &str) -> String {
     if t.owner != caller {
         line.push_str(&format!(" @{}", t.owner));
     }
+    if let Some(w) = &t.waits_on {
+        line.push_str(&format!(" (waits on {w})"));
+    }
     if let Some(o) = &t.outcome {
         line.push_str(&format!(" -> {o}"));
     }
@@ -761,6 +775,7 @@ mod tests {
             closed: closed.then(|| "2026-11-26T00:00:00Z".to_string()),
             closed_by: closed.then(|| "main".to_string()),
             outcome: None,
+            waits_on: None,
             evidence: vec!["adsertio:c-1".into()],
         }
     }

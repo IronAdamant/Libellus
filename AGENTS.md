@@ -60,6 +60,11 @@ cargo build --release --locked
 - `src/board.rs` board tasks, loading and the tree. `src/plan.rs` `libellus_plan`:
   ops, the outline, cascades, the board lock and writes. `src/board_view.rs`
   `libellus_board` and the brief's Board section. `src/html.rs` `board.html`.
+- `src/ledger_feed.rs` `spend --stdin`. `src/meter.rs` meter readings, the
+  projection, context sizes and the brief's `Spend:` lines. `src/ready.rs`
+  `libellus ready`. Settings: `LIBELLUS_CONTEXT_WARN`, `LIBELLUS_PAUSE_AT`.
+  The first write creates the store (`Store::open_or_create`); reads use
+  `Store::find` and answer plainly when it is `None`.
 - `src/doctor.rs` `libellus doctor`.
 - `src/store.rs` store lookup and `Store::lock`.
 - `src/promote.rs` the Relatum promote step. `src/hook.rs` the hook snippet and

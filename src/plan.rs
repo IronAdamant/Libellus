@@ -61,6 +61,7 @@ pub struct Add<'a> {
     pub parent: Option<&'a str>,
     pub owner: Option<&'a str>,
     pub status: Option<&'a str>,
+    pub waits_on: Option<&'a str>,
 }
 
 #[derive(Default)]
@@ -71,6 +72,7 @@ pub struct Set<'a> {
     pub parent: Option<&'a str>,
     pub owner: Option<&'a str>,
     pub outcome: Option<&'a str>,
+    pub waits_on: Option<&'a str>,
     pub evidence: Option<Vec<String>>,
 }
 
@@ -120,6 +122,9 @@ impl Engine {
 
     pub fn add(&mut self, a: &Add) -> Result<String, String> {
         board::validate_title(a.title)?;
+        if let Some(w) = a.waits_on.filter(|w| !w.is_empty()) {
+            note::validate_outcome(w).map_err(|e| e.replacen("outcome", "waits_on", 1))?;
+        }
         let owner = a.owner.unwrap_or(&self.agent).to_string();
         board::check_agent(&owner, "owner")?;
         let status = a.status.unwrap_or("todo");
@@ -177,6 +182,7 @@ impl Engine {
             closed: closed.then(|| self.now.clone()),
             closed_by: closed.then(|| self.agent.clone()),
             outcome: None,
+            waits_on: a.waits_on.filter(|w| !w.is_empty()).map(String::from),
             evidence: Vec::new(),
         };
         self.next_seq += 1;
@@ -199,10 +205,11 @@ impl Engine {
             && s.parent.is_none()
             && s.owner.is_none()
             && s.outcome.is_none()
+            && s.waits_on.is_none()
             && s.evidence.is_none()
         {
             return Err(
-                "set needs at least one of status, title, parent, owner, outcome, evidence".into(),
+                "set needs at least one of status, title, parent, owner, outcome, waits_on, evidence".into(),
             );
         }
         if let Some(title) = s.title {
@@ -214,6 +221,11 @@ impl Engine {
         if let Some(o) = s.outcome {
             if !o.is_empty() {
                 note::validate_outcome(o)?;
+            }
+        }
+        if let Some(w) = s.waits_on {
+            if !w.is_empty() {
+                note::validate_outcome(w).map_err(|e| e.replacen("outcome", "waits_on", 1))?;
             }
         }
         if let Some(ev) = &s.evidence {
@@ -247,6 +259,9 @@ impl Engine {
             }
             if let Some(o) = s.outcome {
                 t.outcome = (!o.is_empty()).then(|| o.to_string());
+            }
+            if let Some(w) = s.waits_on {
+                t.waits_on = (!w.is_empty()).then(|| w.to_string());
             }
             if let Some(ev) = &s.evidence {
                 let mut seen: Vec<String> = Vec::new();
@@ -579,6 +594,7 @@ pub fn apply_outline(
                 parent: under,
                 owner: None,
                 status: Some(item.status),
+                waits_on: None,
             })
             .map_err(|err| format!("outline line {}: {err}", item.line))?;
         stack.push(id);
@@ -607,6 +623,7 @@ fn apply_op(e: &mut Engine, op: &Value) -> Result<(), String> {
                 parent: field_str(v, "parent").filter(|p| !p.is_empty()),
                 owner: field_str(v, "owner"),
                 status: field_str(v, "status"),
+                waits_on: field_str(v, "waits_on"),
             })
             .map(|_| ())
         }
@@ -619,6 +636,7 @@ fn apply_op(e: &mut Engine, op: &Value) -> Result<(), String> {
                 parent: field_str(v, "parent"),
                 owner: field_str(v, "owner"),
                 outcome: field_str(v, "outcome"),
+                waits_on: field_str(v, "waits_on"),
                 evidence: field_list(v, "evidence"),
             })
         }
@@ -640,7 +658,12 @@ fn op_label(op: &Value) -> String {
 }
 
 pub fn run(a: &Args) -> Result<Value, String> {
-    let store = Store::open()?;
+    let (store, created) = Store::open_or_create()?;
+    let reply = run_in(&store, a);
+    crate::store::say_created(reply, &store, created)
+}
+
+fn run_in(store: &Store, a: &Args) -> Result<Value, String> {
     let agent = a.str("agent").unwrap_or_default();
     board::check_agent(agent, "agent")?;
     let ops = a.objects("ops").unwrap_or(&[]);
@@ -658,10 +681,10 @@ pub fn run(a: &Args) -> Result<Value, String> {
         Some(text) => Some(parse_outline(text)?),
         None => None,
     };
-    let dir = board::board_dir(&store)?;
+    let dir = board::board_dir(store)?;
     fsx::make_private_dir(&dir)?;
     let _lock = store.lock(Locked::Board)?;
-    let current = board::load(&store)?;
+    let current = board::load(store)?;
     let counter = dir.join("seq");
     let last_seq = match crate::seq::read_counter(&counter)? {
         Some(v) => v.max(current.max_seq()),
@@ -680,8 +703,8 @@ pub fn run(a: &Args) -> Result<Value, String> {
     e.finish()
         .map_err(|err| format!("nothing written: {err}"))?;
     let archive = e.closed_projects();
-    let written = save(&store, &mut e, &counter, &archive)?;
-    let html = crate::html::write_page(&store, &e.board);
+    let written = save(store, &mut e, &counter, &archive)?;
+    let html = crate::html::write_page(store, &e.board);
     Ok(reply(&e.report, written, html))
 }
 

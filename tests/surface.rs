@@ -7,7 +7,9 @@ use common::*;
 use libellus::json::{self, Value};
 
 /// Most bytes for the compact JSON of the `tools` array, every group on.
-const TOOLS_BUDGET: usize = 8_500;
+/// 1.5.0 raised this from 8,500 for the spend feed (cache, context, key, at),
+/// the meter reading, the board's waits_on and read-only hints: about 800 bytes.
+const TOOLS_BUDGET: usize = 9_200;
 /// Most bytes for the `instructions` string.
 const INSTRUCTIONS_BUDGET: usize = 600;
 

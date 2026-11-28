@@ -8,7 +8,38 @@ use crate::store::{Locked, Store};
 use crate::tool::Args;
 
 pub fn spend(a: &Args) -> Result<Value, String> {
-    let store = Store::open()?;
+    let (store, created) = Store::open_or_create()?;
+    let reply = spend_in(&store, a);
+    crate::store::say_created(reply, &store, created)
+}
+
+fn spend_in(store: &Store, a: &Args) -> Result<Value, String> {
+    if a.has("limit") || a.has("percent") {
+        let others = [
+            "task",
+            "step",
+            "model",
+            "tokens_in",
+            "tokens_out",
+            "cache_read",
+            "cache_write",
+            "context",
+            "key",
+            "cost_micro_usd",
+            "note",
+        ];
+        if let Some(extra) = others.iter().find(|k| a.has(k)) {
+            return Err(format!(
+                "a meter reading takes limit, percent and at; drop {extra}, or drop limit and percent to record spend"
+            ));
+        }
+        return reading_in(store, a);
+    }
+    if !a.has("task") {
+        return Err(
+            "missing required argument: task (or limit and percent for a meter reading)".into(),
+        );
+    }
     let agent = a.str("agent").unwrap_or_default().to_string();
     let task = a.str("task").unwrap_or_default();
     if !fsx::valid_slug(task) {
@@ -31,11 +62,36 @@ pub fn spend(a: &Args) -> Result<Value, String> {
         a.uint("tokens_out"),
         a.uint("cost_micro_usd"),
     );
-    if ti.is_none() && to.is_none() && c.is_none() {
-        return Err("give at least one of tokens_in, tokens_out, cost_micro_usd".into());
+    if ti.is_none()
+        && to.is_none()
+        && c.is_none()
+        && !a.has("cache_read")
+        && !a.has("cache_write")
+        && !a.has("context")
+    {
+        return Err("give at least one of tokens_in, tokens_out, cost_micro_usd, cache_read, cache_write, context".into());
+    }
+    let ts = match a.str("at") {
+        Some(at) if fsx::valid_timestamp(at) => at.to_string(),
+        Some(at) => {
+            return Err(format!(
+                "at \"{}\" is not a time like 2026-11-29T06:28:00Z",
+                fsx::clip(at, 40)
+            ))
+        }
+        None => fsx::now_iso(),
+    };
+    if let Some(k) = a.str("key") {
+        if !ledger::valid_key(k) {
+            return Err("key must be 1 to 128 visible characters, no quotes or backslash".into());
+        }
     }
     let entry = Entry {
-        ts: fsx::now_iso(),
+        cache_read: a.uint("cache_read").unwrap_or(0),
+        cache_write: a.uint("cache_write").unwrap_or(0),
+        context: a.uint("context"),
+        key: a.str("key").map(String::from),
+        ts,
         agent: agent.clone(),
         task: task.to_string(),
         step: step.map(String::from),
@@ -45,16 +101,31 @@ pub fn spend(a: &Args) -> Result<Value, String> {
         cost_micro_usd: c.unwrap_or(0),
         note: a.str("note").map(String::from),
     };
-    let recorded = ledger::append(&store, &entry)?;
-    Ok(Value::obj(vec![
-        ("recorded", Value::Bool(true)),
+    let recorded = ledger::append(store, &entry)?;
+    let mut pairs = vec![
+        ("recorded", Value::Bool(!recorded.duplicate)),
         ("task_total", recorded.task.to_value()),
         ("agent_total", recorded.agent.to_value()),
-    ]))
+    ];
+    if recorded.duplicate {
+        pairs.push(("duplicate", Value::Bool(true)));
+    }
+    Ok(Value::obj(pairs))
 }
 
 /// Move the ledger aside into `archive/` and start a fresh one. The old bytes
 /// are kept. Totals after this call are for the new file only.
+/// `libellus reading`: what the owner read from the host's meter.
+pub fn reading_in(store: &Store, a: &Args) -> Result<Value, String> {
+    let limit = a
+        .str("limit")
+        .ok_or("missing required argument: limit (weekly, for example)")?;
+    let percent = a
+        .uint("percent")
+        .ok_or("missing required argument: percent")?;
+    crate::meter::add_in(store, limit, percent, a.str("at"))
+}
+
 pub fn archive(agent: &str) -> Result<Value, String> {
     let store = Store::open()?;
     let path = store.ledger_path(agent)?;
@@ -125,7 +196,17 @@ pub fn archive(agent: &str) -> Result<Value, String> {
 }
 
 pub fn report(a: &Args) -> Result<Value, String> {
-    let store = Store::open()?;
+    let Some(store) = Store::find()? else {
+        let mut pairs = match ledger::Totals::default().to_value() {
+            Value::Object(p) => p,
+            _ => Vec::new(),
+        };
+        pairs.push((
+            "message".to_string(),
+            Value::str("no ledger yet; the first spend creates it"),
+        ));
+        return Ok(Value::Object(pairs));
+    };
     let task = a.str("task");
     let step = a.str("step");
     if let Some(name) = task {
@@ -152,6 +233,9 @@ pub fn report(a: &Args) -> Result<Value, String> {
         None => store.agents()?,
     };
     let mut entries = Vec::new();
+    // Every agent's lines, whatever the filters: the projection and the
+    // context sizes are about the whole project.
+    let mut everything: Vec<Entry> = Vec::new();
     // Every problem is kept: a left-out line and an overflow can both apply.
     let mut problems: Vec<String> = Vec::new();
     for name in &agents {
@@ -167,6 +251,7 @@ pub fn report(a: &Args) -> Result<Value, String> {
                 ledger::overflow_text(&path, line)
             ));
         }
+        everything.extend(rows.iter().cloned());
         if let Some(task) = task {
             rows.retain(|e| e.task == task);
         }
@@ -205,6 +290,42 @@ pub fn report(a: &Args) -> Result<Value, String> {
             totals_map(&ledger::by_step(&entries)?),
         ));
     }
+    pairs.push(("by_agent".to_string(), by_agent(&entries)));
+    pairs.push(("by_day".to_string(), by_day(&entries)));
+    let settings = crate::meter::Settings::from_env();
+    let now = fsx::now_secs();
+    if a.str("agent").is_some() {
+        // The other agents' lines are needed for the meter.
+        let (all, _) = crate::meter::all_entries(&store);
+        everything = all;
+    }
+    pairs.push((
+        "context".to_string(),
+        Value::obj(vec![
+            ("refresh_past", Value::uint(settings.context_warn)),
+            (
+                "agents",
+                Value::Array(crate::meter::contexts(&everything, &settings, now)),
+            ),
+        ]),
+    ));
+    let readings = crate::meter::load(&store)?;
+    let projection = crate::meter::project(&readings, a.str("limit"), &everything, &settings, now);
+    let shown: Vec<Value> = readings
+        .iter()
+        .rev()
+        .take(10)
+        .rev()
+        .map(|r| {
+            Value::obj(vec![
+                ("limit", Value::str(&r.limit)),
+                ("percent", Value::uint(r.percent)),
+                ("at", Value::str(&r.ts)),
+            ])
+        })
+        .collect();
+    pairs.push(("readings".to_string(), Value::Array(shown)));
+    pairs.push(("projection".to_string(), projection.value));
     if !problems.is_empty() {
         pairs.push((
             "ledger_error".to_string(),
@@ -212,6 +333,32 @@ pub fn report(a: &Args) -> Result<Value, String> {
         ));
     }
     Ok(Value::Object(pairs))
+}
+
+fn by_agent(entries: &[Entry]) -> Value {
+    let mut map: std::collections::BTreeMap<&str, ledger::Totals> =
+        std::collections::BTreeMap::new();
+    for e in entries {
+        let _ = map.entry(e.agent.as_str()).or_default().add(e);
+    }
+    Value::Object(
+        map.into_iter()
+            .map(|(k, t)| (k.to_string(), t.to_value()))
+            .collect(),
+    )
+}
+
+fn by_day(entries: &[Entry]) -> Value {
+    let mut map: std::collections::BTreeMap<&str, ledger::Totals> =
+        std::collections::BTreeMap::new();
+    for e in entries {
+        let _ = map.entry(&e.ts[..10]).or_default().add(e);
+    }
+    Value::Object(
+        map.into_iter()
+            .map(|(k, t)| (k.to_string(), t.to_value()))
+            .collect(),
+    )
 }
 
 fn totals_map(rows: &[(String, ledger::Totals)]) -> Value {

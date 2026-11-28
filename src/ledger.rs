@@ -25,6 +25,14 @@ pub struct Entry {
     pub tokens_out: u64,
     pub cost_micro_usd: u64,
     pub note: Option<String>,
+    /// Tokens read from the prompt cache. Added in 1.5.0; 0 when absent.
+    pub cache_read: u64,
+    /// Tokens written to the prompt cache. Added in 1.5.0; 0 when absent.
+    pub cache_write: u64,
+    /// The size of the agent's context at this request. Added in 1.5.0.
+    pub context: Option<u64>,
+    /// A unique id for the request, so a repeat changes nothing. Added in 1.5.0.
+    pub key: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -33,6 +41,8 @@ pub struct Totals {
     pub tokens_in: u64,
     pub tokens_out: u64,
     pub cost_micro_usd: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
 }
 
 impl Totals {
@@ -44,6 +54,13 @@ impl Totals {
             .cost_micro_usd
             .checked_add(e.cost_micro_usd)
             .ok_or_else(over)?;
+        let cache_read = self.cache_read.checked_add(e.cache_read).ok_or_else(over)?;
+        let cache_write = self
+            .cache_write
+            .checked_add(e.cache_write)
+            .ok_or_else(over)?;
+        self.cache_read = cache_read;
+        self.cache_write = cache_write;
         self.tokens_in = tokens_in;
         self.tokens_out = tokens_out;
         self.cost_micro_usd = cost_micro_usd;
@@ -51,13 +68,31 @@ impl Totals {
         Ok(())
     }
 
+    /// The cache figures appear only when something was recorded, so the
+    /// answer for a ledger typed by hand is the same as in 1.4.
     pub fn to_value(&self) -> Value {
-        Value::obj(vec![
+        let mut p = vec![
             ("entries", Value::uint(self.entries)),
             ("tokens_in", Value::uint(self.tokens_in)),
             ("tokens_out", Value::uint(self.tokens_out)),
-            ("cost_micro_usd", Value::uint(self.cost_micro_usd)),
-        ])
+        ];
+        if self.cache_read > 0 {
+            p.push(("cache_read", Value::uint(self.cache_read)));
+        }
+        if self.cache_write > 0 {
+            p.push(("cache_write", Value::uint(self.cache_write)));
+        }
+        p.push(("cost_micro_usd", Value::uint(self.cost_micro_usd)));
+        Value::obj(p)
+    }
+
+    /// Tokens the host most likely counts against a limit: what was sent,
+    /// what came back and what was written to the cache. Reading the cache
+    /// again is left out.
+    pub fn fresh(&self) -> u64 {
+        self.tokens_in
+            .saturating_add(self.tokens_out)
+            .saturating_add(self.cache_write)
     }
 }
 
@@ -76,6 +111,20 @@ impl Entry {
         }
         p.push(("tokens_in", Value::uint(self.tokens_in)));
         p.push(("tokens_out", Value::uint(self.tokens_out)));
+        // The 1.5 fields are written only when set, so a line typed the 1.4
+        // way is byte for byte what 1.4.1 wrote and read.
+        if self.cache_read > 0 {
+            p.push(("cache_read", Value::uint(self.cache_read)));
+        }
+        if self.cache_write > 0 {
+            p.push(("cache_write", Value::uint(self.cache_write)));
+        }
+        if let Some(c) = self.context {
+            p.push(("context", Value::uint(c)));
+        }
+        if let Some(k) = &self.key {
+            p.push(("key", Value::str(k)));
+        }
         p.push(("cost_micro_usd", Value::uint(self.cost_micro_usd)));
         if let Some(n) = &self.note {
             p.push(("note", Value::str(n)));
@@ -98,6 +147,10 @@ impl Entry {
             "tokens_out",
             "cost_micro_usd",
             "note",
+            "cache_read",
+            "cache_write",
+            "context",
+            "key",
         ];
         if let Some((k, _)) = pairs.iter().find(|(k, _)| !KEYS.contains(&k.as_str())) {
             return Err(format!("unknown field \"{k}\""));
@@ -117,7 +170,18 @@ impl Entry {
                 .ok_or_else(|| format!("\"{k}\" must be a whole number")),
             None => Err(format!("missing \"{k}\"")),
         };
+        let n_opt = |k: &str| match v.get(k) {
+            Some(x) => x
+                .as_u64()
+                .map(Some)
+                .ok_or_else(|| format!("\"{k}\" must be a whole number")),
+            None => Ok(None),
+        };
         Ok(Entry {
+            cache_read: n_opt("cache_read")?.unwrap_or(0),
+            cache_write: n_opt("cache_write")?.unwrap_or(0),
+            context: n_opt("context")?,
+            key: opt("key")?,
             ts: need("ts")?,
             agent: need("agent")?,
             task: need("task")?,
@@ -146,6 +210,11 @@ impl Entry {
                 return Some(format!("step \"{step}\" is not a slug"));
             }
         }
+        if let Some(key) = &self.key {
+            if !valid_key(key) {
+                return Some(format!("key \"{}\" is not a valid key", fsx::clip(key, 40)));
+            }
+        }
         if !fsx::valid_timestamp(&self.ts) {
             return Some(format!(
                 "timestamp \"{}\" is not YYYY-MM-DDTHH:MM:SSZ",
@@ -154,6 +223,15 @@ impl Entry {
         }
         None
     }
+}
+
+/// A request key: 1 to 128 visible ASCII characters, no quotes or spaces.
+pub fn valid_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"' && b != 92)
 }
 
 /// One ledger file after a single read. `entries` are the lines that count.
@@ -211,6 +289,29 @@ pub const MAX_LEDGER_LINE: usize = 64 * 1024;
 /// `ledger.meta` still matches the file length and the last line, the totals
 /// are taken from that cache instead of parsing the file again.
 pub fn append(store: &Store, entry: &Entry) -> Result<Recorded, String> {
+    if entry.key.is_some() {
+        // A keyed entry must be checked against the keys already written,
+        // which needs the whole file: the batch path does exactly that.
+        let batch = append_batch(store, vec![entry.clone()])?;
+        let duplicate = batch.duplicates > 0;
+        let agent = batch
+            .agents
+            .into_iter()
+            .next()
+            .map(|(_, t)| t)
+            .unwrap_or_default();
+        let all = read(store, &entry.agent)?;
+        let task = all
+            .entries
+            .iter()
+            .filter(|e| e.task == entry.task)
+            .try_fold(Totals::default(), |mut t, e| t.add(e).map(|_| t))?;
+        return Ok(Recorded {
+            agent,
+            task,
+            duplicate,
+        });
+    }
     let path = store.ledger_path(&entry.agent)?;
     if let Some(dir) = path.parent() {
         fsx::make_private_dir(dir)?;
@@ -290,6 +391,141 @@ pub fn append(store: &Store, entry: &Entry) -> Result<Recorded, String> {
     Ok(Recorded {
         agent: agent_totals,
         task: task_totals,
+        duplicate: false,
+    })
+}
+
+/// What `append_batch` did. `agents` holds each touched agent's totals
+/// after the call, sorted by name.
+pub struct Batch {
+    pub recorded: u64,
+    pub duplicates: u64,
+    pub agents: Vec<(String, Totals)>,
+}
+
+struct Prepared {
+    agent: String,
+    path: std::path::PathBuf,
+    prev_len: u64,
+    bytes: Vec<u8>,
+    all: Vec<Entry>,
+    totals: Totals,
+}
+
+/// Append many entries in one call, all or nothing. Each agent's ledger is
+/// locked once (agents in name order, so two writers cannot wait on each
+/// other), read once, and written with one `write`. An entry whose `key` is
+/// already in that agent's ledger, or earlier in this call, changes nothing.
+/// Every check runs before the first byte is written; if a later write fails,
+/// the files already extended are cut back.
+pub fn append_batch(store: &Store, entries: Vec<Entry>) -> Result<Batch, String> {
+    let mut groups: std::collections::BTreeMap<String, Vec<Entry>> =
+        std::collections::BTreeMap::new();
+    for entry in entries {
+        if let Some(why) = entry.rejected(&entry.agent.clone()) {
+            return Err(why);
+        }
+        groups.entry(entry.agent.clone()).or_default().push(entry);
+    }
+    let mut locks = Vec::new();
+    for agent in groups.keys() {
+        let path = store.ledger_path(agent)?;
+        if let Some(dir) = path.parent() {
+            fsx::make_private_dir(dir)?;
+        }
+        locks.push(store.lock(Locked::Ledger(agent))?);
+    }
+    let mut prepared: Vec<Prepared> = Vec::new();
+    let (mut recorded, mut duplicates) = (0u64, 0u64);
+    for (agent, fresh) in groups {
+        let path = store.ledger_path(&agent)?;
+        fsx::refuse_special(&path)?;
+        let existing = read(store, &agent)?;
+        if existing.torn {
+            return Err(format!(
+                "not recorded: {} ends in a partial line. Finish that line with a newline, or delete it. Nothing was written.",
+                path.display()
+            ));
+        }
+        let (mut totals, bad) = existing.sum();
+        if let Some(over) = bad {
+            return Err(format!(
+                "not recorded: {}. Nothing was written.",
+                overflow_text(&path, over.line)
+            ));
+        }
+        let mut keys: std::collections::HashSet<String> = existing
+            .entries
+            .iter()
+            .filter_map(|e| e.key.clone())
+            .collect();
+        let prev_len = match fsx::file_kind(&path)? {
+            fsx::FileKind::Regular { len } => len,
+            _ => 0,
+        };
+        let mut bytes = String::new();
+        let mut all = existing.entries;
+        for entry in fresh {
+            if let Some(key) = &entry.key {
+                if !keys.insert(key.clone()) {
+                    duplicates += 1;
+                    continue;
+                }
+            }
+            let mut line = entry.to_line();
+            line.push('\n');
+            if line.len() > MAX_LEDGER_LINE {
+                return Err(format!(
+                    "not recorded: a line for agent {agent} is {} bytes, over the {MAX_LEDGER_LINE} byte line cap. Nothing was written.",
+                    line.len()
+                ));
+            }
+            if totals.add(&entry).is_err() {
+                return Err(format!(
+                    "not recorded: adding these entries to {} would overflow a 64-bit total. Nothing was written.",
+                    path.display()
+                ));
+            }
+            bytes.push_str(&line);
+            all.push(entry);
+            recorded += 1;
+        }
+        if prev_len > MAX_LEDGER_BYTES || prev_len + bytes.len() as u64 > MAX_LEDGER_BYTES {
+            return Err(format!(
+                "not recorded: {} is {prev_len} bytes and these lines add {}, which would pass the {MAX_LEDGER_BYTES} byte cap. Nothing was written. Archive it: libellus ledger --agent {agent} --archive",
+                path.display(),
+                bytes.len()
+            ));
+        }
+        prepared.push(Prepared {
+            agent,
+            path,
+            prev_len,
+            bytes: bytes.into_bytes(),
+            all,
+            totals,
+        });
+    }
+    let mut written: Vec<&Prepared> = Vec::new();
+    for p in prepared.iter().filter(|p| !p.bytes.is_empty()) {
+        if let Err(e) = write_line(&p.path, p.prev_len, &p.bytes) {
+            for done in written {
+                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&done.path) {
+                    let _ = f.set_len(done.prev_len).and_then(|_| f.sync_all());
+                }
+            }
+            return Err(format!("{e} Nothing was recorded."));
+        }
+        written.push(p);
+    }
+    for p in written {
+        let _ = ledger_meta::store_entries(&p.path, &p.all);
+    }
+    drop(locks);
+    Ok(Batch {
+        recorded,
+        duplicates,
+        agents: prepared.into_iter().map(|p| (p.agent, p.totals)).collect(),
     })
 }
 
@@ -449,6 +685,8 @@ impl Summed {
 pub struct Recorded {
     pub agent: Totals,
     pub task: Totals,
+    /// The entry's key was already in the ledger, so nothing was written.
+    pub duplicate: bool,
 }
 
 /// Read a ledger and sum what fits. A corrupt line is still a hard error.
@@ -667,6 +905,10 @@ mod tests {
             tokens_out: 1,
             cost_micro_usd: 10,
             note: None,
+            cache_read: 0,
+            cache_write: 0,
+            context: None,
+            key: None,
         }
     }
 

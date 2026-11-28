@@ -317,6 +317,9 @@ fn details(h: &mut String, t: &Task) {
         esc(&t.updated),
         esc(&t.updated_by)
     ));
+    if let Some(w) = &t.waits_on {
+        h.push_str(&format!("<div class=\"meta\">Waits on: {}</div>\n", esc(w)));
+    }
     if let Some(o) = &t.outcome {
         h.push_str(&format!("<div class=\"meta\">Outcome: {}</div>\n", esc(o)));
     }

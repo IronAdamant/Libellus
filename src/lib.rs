@@ -14,13 +14,16 @@ pub mod html;
 pub mod json;
 pub mod ledger;
 pub mod ledger_cmd;
+pub mod ledger_feed;
 pub mod ledger_meta;
 pub mod mcp;
+pub mod meter;
 pub mod note;
 pub mod note_cmd;
 pub mod oslock;
 pub mod plan;
 pub mod promote;
+pub mod ready;
 pub mod reap;
 pub mod seq;
 pub mod store;
@@ -35,5 +38,6 @@ pub static SERVER: mcp::Server = mcp::Server {
     instructions: "Libellus is your private notepad and token ledger, plus one task board shared by every agent. Call libellus_brief at session start and after compaction. Note decisions, dead ends and open questions as you work (libellus_note) and close them with libellus_resolve; both take batches. Plan on the board with libellus_plan (outline or ops; owner hands a subtree to a sub-agent) and tick tasks in batches. Report tokens and cost with libellus_spend. Share a note only by libellus_promote (Relatum). Evidence is tool:reference, never a copy.",
     tools: tools::TOOLS,
     groups: tools::GROUPS,
+    read_only: tools::READ_ONLY,
     project: store::project_dir,
 };

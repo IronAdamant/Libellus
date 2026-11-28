@@ -22,6 +22,8 @@ pub struct Server {
     pub instructions: &'static str,
     pub tools: &'static [Tool],
     pub groups: &'static [&'static str],
+    /// Tools that change nothing, sent with `readOnlyHint` in `tools/list`.
+    pub read_only: &'static [&'static str],
     /// The project folder, used to find AGENTS.md. `None` turns groups off.
     pub project: fn() -> Option<PathBuf>,
 }
@@ -226,11 +228,18 @@ fn list(server: &Server) -> Value {
                 d.push_str(" NOTICE: ");
                 d.push_str(n);
             }
-            Value::obj(vec![
+            let mut pairs = vec![
                 ("name", Value::str(t.name)),
                 ("description", Value::String(d)),
                 ("inputSchema", t.schema()),
-            ])
+            ];
+            if server.read_only.contains(&t.name) {
+                pairs.push((
+                    "annotations",
+                    Value::obj(vec![("readOnlyHint", Value::Bool(true))]),
+                ));
+            }
+            Value::obj(pairs)
         })
         .collect();
     Value::obj(vec![("tools", Value::Array(tools))])

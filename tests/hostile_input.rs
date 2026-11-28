@@ -129,7 +129,7 @@ fn paths_outside_the_store_are_refused() {
 }
 
 #[test]
-fn no_store_is_an_error_and_creates_nothing() {
+fn the_first_write_creates_the_store_and_says_so_once() {
     let dir = project("nostore");
     let replies = talk(
         &dir,
@@ -140,10 +140,21 @@ fn no_store_is_an_error_and_creates_nothing() {
         )
         .as_bytes(),
     );
-    assert!(
-        is_error(&replies[0]) && replies[0].contains("libellus init"),
-        "{}",
-        replies[0]
+    assert!(is_ok(&replies[0]), "{}", replies[0]);
+    assert!(replies[0].contains("store_created"), "{}", replies[0]);
+    assert!(dir.join(".libellus/agents/main").exists());
+    let again = talk(
+        &dir,
+        call(
+            "libellus_note",
+            r#"{"agent":"main","kind":"finding","summary":"t"}"#,
+            1,
+        )
+        .as_bytes(),
     );
-    assert!(!dir.join(".libellus").exists());
+    assert!(
+        is_ok(&again[0]) && !again[0].contains("store_created"),
+        "{}",
+        again[0]
+    );
 }

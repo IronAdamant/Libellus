@@ -96,6 +96,15 @@ libellus board --agent main
 libellus spend --agent main --task retry --tokens_in 100 --tokens_out 20 --cost_micro_usd 1000
 libellus ledger --agent main
 
+# Feed the ledger from the host usage records (one JSON object per line,
+# repeats of a key change nothing), and record what the usage meter shows.
+libellus spend --stdin < usage.jsonl
+libellus reading --limit weekly --percent 87
+libellus ledger --json   # by agent, task and day; context sizes; when the limit is reached
+
+# Is the store set up? (One line. The first write creates it by itself.)
+libellus ready --json
+
 # The text to put back into the session after compaction.
 libellus brief --agent main
 ```
@@ -155,6 +164,8 @@ with an outcome that starts `SUPERSEDED:` or `REVERSED:`. Evidence is a
 pointer such as `trammel:plan-3/step-2`, not a copy of the proof.
 
 ### The board
+
+The board shows what is waiting (todo), what is running (doing) and what is blocked on what (a task can say `waits_on`: a task id or one line). The compaction brief shows it, so a lead can keep its queue here instead of in a file.
 
 Notes are private. The board is shared by every agent in the store: one
 file per task under `.libellus/board/`. The pattern is:
@@ -378,7 +389,31 @@ Most of a tick is rewriting the page, which reads every agent's notes for
 the open questions. An outline pays one synced file write per task, which is
 slow on macOS; it is still one call instead of 200.
 
+## Spend, readings and the limit
+
+No tool can read the host usage meter, so the owner reads it aloud and you
+record it: `libellus reading --limit weekly --percent 87` (over MCP,
+`libellus_spend` with `limit` and `percent`). Mem-Harness, or any script, feeds
+token usage with `libellus spend --stdin`: one JSON object per line with
+`agent`, `task`, and any of `step`, `model`, `tokens_in`, `tokens_out`,
+`cache_read`, `cache_write`, `context`, `key`, `at`, `note`,
+`cost_micro_usd`. A `key` already in that agent's ledger changes nothing;
+an unknown field or a bad line refuses the whole call.
+
+`libellus ledger` then shows totals by agent, task and day, each agent's
+latest context size (flagged for a refresh past 350,000), and a projection:
+percent per hour, measured from the readings and the tokens recorded between
+them, and when the 80% and 100% lines are reached. With fewer than two
+readings it says what is missing. The brief carries a `Spend:` line when
+there is something to say. Settings: `LIBELLUS_CONTEXT_WARN` (350000) and
+`LIBELLUS_PAUSE_AT` (80). The tokens that count toward a limit are taken as
+`tokens_in + tokens_out + cache_write`; reading the cache again is left out.
+
 ## Upgrading
+
+1.5.0 reads a 1.4 store unchanged. Once a ledger holds a line with one of the
+new fields (`cache_read`, `cache_write`, `context`, `key`), or a task has
+`waits_on`, 1.4 refuses that file, so upgrade every writer first.
 
 Stores from 1.0.0 to 1.3.1 are read unchanged. 1.4.0 replaces the lock
 files: locks now live in `.libellus/locks/` and are operating-system locks

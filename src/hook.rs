@@ -206,6 +206,10 @@ fn output(event: &str, text: &str) -> String {
 }
 
 fn brief_text(agent: &str) -> Result<String, String> {
+    // A project that has not used Libellus yet gets no injected text.
+    if crate::store::Store::find()?.is_none() {
+        return Err("no .libellus store here yet; nothing to brief".into());
+    }
     let tool = crate::tools::TOOLS
         .iter()
         .find(|t| t.name == "libellus_brief")

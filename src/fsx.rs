@@ -403,12 +403,38 @@ pub fn join_child(base: &Path, segments: &[&str]) -> Result<PathBuf, String> {
     Ok(p)
 }
 
-/// Current UTC time as `YYYY-MM-DDTHH:MM:SSZ`.
-pub fn now_iso() -> String {
-    let secs = std::time::SystemTime::now()
+/// Seconds since 1970 now.
+pub fn now_secs() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+/// Seconds since 1970 of a checked `YYYY-MM-DDTHH:MM:SSZ` time.
+pub fn epoch_of(ts: &str) -> Option<i64> {
+    if !valid_timestamp(ts) {
+        return None;
+    }
+    let n = |a: usize, b: usize| ts[a..b].parse::<i64>().ok();
+    let (y, m, d) = (n(0, 4)?, n(5, 7)?, n(8, 10)?);
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2.rem_euclid(400);
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + n(11, 13)? * 3600 + n(14, 16)? * 60 + n(17, 19)?)
+}
+
+/// Current UTC time as `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn now_iso() -> String {
+    iso_of(now_secs())
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` for seconds since 1970.
+pub fn iso_of(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
@@ -451,6 +477,15 @@ mod tests {
 
     #[test]
     fn dates_are_right() {
+        assert_eq!(epoch_of("1970-01-02T00:00:01Z"), Some(86_401));
+        assert_eq!(
+            iso_of(epoch_of("2026-11-29T06:28:00Z").unwrap()),
+            "2026-11-29T06:28:00Z"
+        );
+        assert_eq!(
+            epoch_of("2024-02-29T23:59:59Z").map(iso_of).as_deref(),
+            Some("2024-02-29T23:59:59Z")
+        );
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(20_782), (2026, 11, 25));
         assert!(valid_timestamp("2026-11-25T00:00:00Z"));

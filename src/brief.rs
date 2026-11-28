@@ -17,8 +17,22 @@ const MAX_TEXT: usize = 8192;
 const STATE_CHARS: usize = 500;
 
 pub fn run(a: &Args) -> Result<Value, String> {
-    let store = Store::open()?;
     let agent = a.str("agent").unwrap_or_default();
+    let Some(store) = Store::find()? else {
+        return Ok(Value::obj(vec![
+            ("agent", Value::str(agent)),
+            ("truncated", Value::Bool(false)),
+            (
+                "text",
+                Value::String(format!(
+                    "# Libellus brief for {agent}\n\nNo notes yet, and no board or ledger. The first {}, {} or {} creates the store.\n",
+                    crate::tool::seen("libellus_note"),
+                    crate::tool::seen("libellus_plan"),
+                    crate::tool::seen("libellus_spend"),
+                )),
+            ),
+        ]));
+    };
     let _ = crate::reap::reap_abandoned(&store.dir);
     let requested = a.uint("max_items").unwrap_or(5) as usize;
     let max = if requested == 0 {
@@ -94,15 +108,14 @@ pub fn run(a: &Args) -> Result<Value, String> {
         }
     }
     text.push('\n');
-    let board_on = crate::groups::enabled(
+    let enabled = crate::groups::enabled(
         crate::tools::TOOLS,
         "libellus",
         crate::tools::GROUPS,
         Some(&store.project),
-    )
-    .tools
-    .iter()
-    .any(|t| t.group == "board");
+    );
+    let board_on = enabled.tools.iter().any(|t| t.group == "board");
+    let ledger_on = enabled.tools.iter().any(|t| t.group == "ledger");
     let mut board_value = None;
     let mut board_error = None;
     let mut board_open_mine = 0;
@@ -191,10 +204,27 @@ pub fn run(a: &Args) -> Result<Value, String> {
         ));
     }
     if tasks.len() > shown_tasks {
+        let rest = if ledger_on {
+            format!(" The rest are in {}.", crate::tool::seen("libellus_ledger"))
+        } else {
+            String::new()
+        };
         text.push_str(&format!(
-            "Showing {shown_tasks} of {} tasks, newest spend first. The rest are in libellus_ledger.\n",
+            "Showing {shown_tasks} of {} tasks, newest spend first.{rest}\n",
             tasks.len()
         ));
+    }
+    let spend_watch = if ledger_on {
+        crate::meter::brief_lines(
+            &store,
+            &crate::meter::Settings::from_env(),
+            crate::fsx::now_secs(),
+        )
+    } else {
+        Vec::new()
+    };
+    for line in &spend_watch {
+        text.push_str(&format!("\nSpend: {line}\n"));
     }
     for warning in loaded.warnings.iter().chain(ledger_warnings.iter()) {
         text.push_str(&format!("\nWarning: {warning}\n"));
@@ -263,8 +293,17 @@ pub fn run(a: &Args) -> Result<Value, String> {
             ]),
         ),
         ("truncated".to_string(), Value::Bool(truncated)),
-        ("text".to_string(), Value::String(text)),
+        (
+            "text".to_string(),
+            Value::String(crate::tool::localize(&text)),
+        ),
     ];
+    if !spend_watch.is_empty() {
+        pairs.push((
+            "spend_watch".to_string(),
+            Value::Array(spend_watch.iter().map(Value::str).collect()),
+        ));
+    }
     if let Some(b) = board_value {
         pairs.push(("board".to_string(), b));
     }
