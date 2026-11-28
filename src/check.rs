@@ -16,7 +16,15 @@ pub struct Scan {
 }
 
 pub fn run() -> Result<Value, String> {
-    let store = Store::open()?;
+    let Some(store) = Store::find()? else {
+        return Ok(Value::obj(vec![
+            ("ok", Value::Bool(true)),
+            (
+                "message",
+                Value::str("no store yet; the first write creates it"),
+            ),
+        ]));
+    };
     let removed = crate::reap::reap_abandoned(&store.dir);
     let scan = scan(&store)?;
     if !scan.problems.is_empty() {

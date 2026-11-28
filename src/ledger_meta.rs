@@ -120,6 +120,8 @@ pub fn save(ledger: &Path, cache: &Cache) -> Result<(), String> {
         ("tokens_in", Value::uint(cache.totals.tokens_in)),
         ("tokens_out", Value::uint(cache.totals.tokens_out)),
         ("cost_micro_usd", Value::uint(cache.totals.cost_micro_usd)),
+        ("cache_read", Value::uint(cache.totals.cache_read)),
+        ("cache_write", Value::uint(cache.totals.cache_write)),
         ("tasks", Value::Object(task_pairs)),
     ]);
     fsx::write_atomic(&path, body.to_json().as_bytes(), true)
@@ -131,6 +133,8 @@ fn totals_value(totals: &Totals) -> Value {
         ("tokens_in", Value::uint(totals.tokens_in)),
         ("tokens_out", Value::uint(totals.tokens_out)),
         ("cost_micro_usd", Value::uint(totals.cost_micro_usd)),
+        ("cache_read", Value::uint(totals.cache_read)),
+        ("cache_write", Value::uint(totals.cache_write)),
     ])
 }
 
@@ -172,6 +176,12 @@ fn totals_of(value: &Value) -> Option<Totals> {
         tokens_in: value.get("tokens_in")?.as_u64()?,
         tokens_out: value.get("tokens_out")?.as_u64()?,
         cost_micro_usd: value.get("cost_micro_usd")?.as_u64()?,
+        // A cache written by 1.4 has no cache figures: that ledger had none.
+        cache_read: value.get("cache_read").and_then(Value::as_u64).unwrap_or(0),
+        cache_write: value
+            .get("cache_write")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
     })
 }
 

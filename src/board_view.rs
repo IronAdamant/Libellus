@@ -9,9 +9,15 @@ use crate::tool::Args;
 const MAX_TEXT: usize = 16_384;
 
 pub fn run(a: &Args) -> Result<Value, String> {
-    let store = Store::open()?;
     let agent = a.str("agent").unwrap_or_default();
     board::check_agent(agent, "agent")?;
+    let Some(store) = Store::find()? else {
+        return Ok(Value::obj(vec![
+            ("text", Value::String(format!("The board is empty. Plan with {} (an outline makes a whole tree in one call).\n", crate::tool::seen("libellus_plan")))),
+            ("counts", board::Board::default().counts().to_value()),
+            ("shown", Value::uint(0)),
+        ]));
+    };
     if let Some(o) = a.str("owner") {
         board::check_agent(o, "owner")?;
     }
@@ -132,8 +138,13 @@ pub fn section(live: &Board, archived: usize, agent: &str, max: usize) -> Sectio
     let mut rows = Vec::new();
     for (_, _, t) in mine.iter().take(max) {
         let path = live.path(&t.id).join(" > ");
+        let waits = t
+            .waits_on
+            .as_ref()
+            .map(|w| format!(" (waits on {w})"))
+            .unwrap_or_default();
         text.push_str(&format!(
-            "- {} {}: {}\n",
+            "- {} {}: {}{waits}\n",
             board::mark(&t.status),
             path,
             t.title
@@ -163,9 +174,46 @@ pub fn section(live: &Board, archived: usize, agent: &str, max: usize) -> Sectio
         c.line(),
         archived
     ));
+    // The lead's view: what is blocked, whoever owns it, and on what.
+    let blocked: Vec<&board::Task> = live
+        .tree_order()
+        .into_iter()
+        .map(|(t, _)| t)
+        .filter(|t| t.status == "blocked" && t.owner != agent)
+        .filter(|t| {
+            !live
+                .children(&t.id)
+                .iter()
+                .any(|c| live.get(c).is_some_and(|c| is_open(&c.status)))
+        })
+        .collect();
+    let mut blocked_rows = Vec::new();
+    for t in blocked.iter().take(max) {
+        let waits = t.waits_on.as_deref().unwrap_or("not said");
+        text.push_str(&format!(
+            "- blocked {} @{}: {} (waits on {waits})\n",
+            t.id, t.owner, t.title
+        ));
+        blocked_rows.push(Value::obj(vec![
+            ("id", Value::str(&t.id)),
+            ("owner", Value::str(&t.owner)),
+            ("title", Value::str(&t.title)),
+            (
+                "waits_on",
+                t.waits_on.as_deref().map_or(Value::Null, Value::str),
+            ),
+        ]));
+    }
+    if blocked.len() > max {
+        text.push_str(&format!(
+            "Showing {max} of {} blocked tasks owned by others.\n",
+            blocked.len()
+        ));
+    }
     let value = Value::obj(vec![
         ("tasks", Value::Array(rows)),
         ("open_mine", Value::uint(total as u64)),
+        ("blocked_others", Value::Array(blocked_rows)),
         ("counts", c.to_value()),
         ("archived_projects", Value::uint(archived as u64)),
     ]);

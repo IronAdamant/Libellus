@@ -30,7 +30,12 @@ const SINGLE: &[&str] = &[
 ];
 
 pub fn add(a: &Args) -> Result<Value, String> {
-    let store = Store::open()?;
+    let (store, created) = Store::open_or_create()?;
+    let reply = add_in(&store, a);
+    crate::store::say_created(reply, &store, created)
+}
+
+fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
     let agent = a.str("agent").unwrap_or_default();
     let notes_dir = store.notes_dir(agent)?;
     let Some(items) = a.objects("notes") else {

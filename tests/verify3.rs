@@ -401,9 +401,10 @@ fn a_bare_libellus_dir_needs_init_and_dirs_are_private() {
         .env_remove("LIBELLUS_AGENT")
         .output()
         .unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{err}");
-    assert!(err.contains("libellus init"), "{err}");
+    // A read against a store that was never set up answers plainly.
+    let body = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{body}");
+    assert!(body.contains("no notes yet"), "{body}");
 
     init(&dir);
     #[cfg(unix)]

@@ -340,6 +340,10 @@ fn seed_ledger(store: &Path, n: usize) -> Result<(), String> {
         tokens_out: 2,
         cost_micro_usd: 5,
         note: None,
+        cache_read: 0,
+        cache_write: 0,
+        context: None,
+        key: None,
     };
     let line = entry.to_line();
     let mut f = File::create(&path).map_err(|e| e.to_string())?;

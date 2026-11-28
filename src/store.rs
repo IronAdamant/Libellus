@@ -9,6 +9,7 @@
 //! ```
 
 use crate::fsx;
+use crate::json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -23,6 +24,8 @@ pub enum Locked<'a> {
     Seq(&'a str),
     /// Every board write, from the read to the last write.
     Board,
+    /// The meter readings file.
+    Readings,
 }
 
 /// How long a writer waits for a lock before it gives up.
@@ -46,9 +49,31 @@ fn env_dir() -> Option<PathBuf> {
 }
 
 impl Store {
+    /// The store, or an error that says there is none. Writers use
+    /// `open_or_create`; readers use `find` and answer plainly when it is `None`.
     pub fn open() -> Result<Store, String> {
+        Store::find()?.ok_or_else(|| {
+            "no notes yet: there is no .libellus folder here or above. The first note, board item or spend creates it (or run `libellus init`)".to_string()
+        })
+    }
+
+    /// The store for a write: found, or created where `libellus init` would
+    /// create it. The flag is true when this call created it, so the reply
+    /// can say so once.
+    pub fn open_or_create() -> Result<(Store, bool), String> {
+        match Store::find()? {
+            Some(store) => Ok((store, false)),
+            None => Store::init().map(|s| (s, true)),
+        }
+    }
+
+    /// The store, or `None` when there is none yet. A damaged one is an error.
+    pub fn find() -> Result<Option<Store>, String> {
         if let Some(dir) = env_dir() {
-            return Store::at(dir);
+            if fs::symlink_metadata(&dir).is_err() {
+                return Ok(None);
+            }
+            return Store::at_found(dir);
         }
         let cwd =
             std::env::current_dir().map_err(|e| format!("cannot read the working folder: {e}"))?;
@@ -57,7 +82,7 @@ impl Store {
             let cand = cur.join(".libellus");
             if let Ok(m) = fs::symlink_metadata(&cand) {
                 if m.is_dir() {
-                    return Store::at(cand);
+                    return Store::at_found(cand);
                 }
                 // A symlink or file here is this folder's store gone wrong.
                 // Walking past it would write into a parent's store instead.
@@ -71,7 +96,19 @@ impl Store {
                 None => break,
             }
         }
-        Err("no .libellus folder here or above. Run `libellus init` in the project folder, or set LIBELLUS_DIR".to_string())
+        Ok(None)
+    }
+
+    /// A folder that exists. One without an `agents` folder is a store that
+    /// was never set up: `None`, and the first write completes it.
+    fn at_found(dir: PathBuf) -> Result<Option<Store>, String> {
+        if fs::symlink_metadata(dir.join("agents")).is_err() {
+            return match fs::symlink_metadata(&dir) {
+                Ok(m) if m.is_dir() => Ok(None),
+                _ => Store::at(dir).map(Some),
+            };
+        }
+        Store::at(dir).map(Some)
     }
 
     fn at(dir: PathBuf) -> Result<Store, String> {
@@ -152,6 +189,7 @@ impl Store {
             Locked::Ledger(agent) => self.lock_name(agent, "ledger")?,
             Locked::Seq(agent) => self.lock_name(agent, "seq")?,
             Locked::Board => "board.lock".to_string(),
+            Locked::Readings => "readings.lock".to_string(),
         };
         // Refuse a symlinked locks folder before creating anything in it.
         let dir = fsx::join_child(&self.dir, &["locks"])?;
@@ -205,6 +243,28 @@ impl Store {
         out.sort();
         Ok(out)
     }
+}
+
+/// Add `store_created` to a write's reply when this call created the store,
+/// so the agent is told once and never has to set anything up.
+pub fn say_created(
+    reply: Result<Value, String>,
+    store: &Store,
+    created: bool,
+) -> Result<Value, String> {
+    let mut value = reply?;
+    if created {
+        if let Value::Object(pairs) = &mut value {
+            pairs.push((
+                "store_created".to_string(),
+                Value::String(format!(
+                    "{} did not exist; this write created it",
+                    store.dir.display()
+                )),
+            ));
+        }
+    }
+    Ok(value)
 }
 
 /// The folder whose AGENTS.md chooses the tool groups. With a store, that is

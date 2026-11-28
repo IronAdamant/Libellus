@@ -30,8 +30,15 @@ USAGE
                                               print the compaction brief as text
   libellus promote --agent A --id I --scope SCOPE
   libellus spend --agent A --task T [--step S] [--model M] [--tokens_in N] [--tokens_out N]
+                 [--cache_read N] [--cache_write N] [--context N] [--key K] [--at TIME]
                  [--cost_micro_usd N] [--note TEXT]
-  libellus ledger [--agent A] [--task T] [--step S]
+  libellus spend --stdin              one JSON object per line on stdin, all or nothing; a line
+                                      whose key is already in that agent's ledger changes nothing
+  libellus reading --limit weekly --percent 87 [--at 2026-11-29T06:28:00Z]
+                                      record what the usage meter shows
+  libellus ledger [--agent A] [--task T] [--step S] [--limit NAME] [--json]
+                                      totals by agent, task, day; context sizes; projection
+  libellus ready [--json]             is the store set up? (one line; exit 0)
   libellus ledger --agent A --archive   move the ledger into archive/ and start a fresh one
   libellus hook --agent NAME [--host cursor|claude|generic]
   libellus hook-run session-start --agent NAME | subagent-start
@@ -56,6 +63,25 @@ pub fn run(args: &[String], as_mcp: bool) -> i32 {
         eprintln!("{HELP}");
         return 2;
     };
+    // `reading` is `spend` with a meter figure: the same tool, the same lock.
+    let renamed: Vec<String>;
+    let args = if cmd == "reading" {
+        let has = |f: &str| {
+            args.iter()
+                .any(|a| a == f || a.starts_with(&format!("{f}=")))
+        };
+        if !has("--limit") || !has("--percent") {
+            eprintln!("error: reading needs --limit NAME and --percent N, for example: libellus reading --limit weekly --percent 87");
+            return 2;
+        }
+        renamed = std::iter::once("spend".to_string())
+            .chain(args[1..].iter().cloned())
+            .collect();
+        &renamed[..]
+    } else {
+        args
+    };
+    let cmd = &args[0];
     // These commands take no arguments. An extra one is a usage error, not
     // something to ignore.
     let fixed = matches!(
@@ -91,6 +117,21 @@ pub fn run(args: &[String], as_mcp: bool) -> i32 {
                 .map(|s| Value::obj(vec![("store", Value::String(s.dir.display().to_string()))])),
         ),
         "check" => finish(crate::check::run()),
+        "spend" if args[1..].iter().any(|a| a == "--stdin") => {
+            if args.len() != 2 {
+                eprintln!(
+                    "error: spend --stdin takes no other flag; every field comes from the lines"
+                );
+                return 2;
+            }
+            let mut text = String::new();
+            if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut text) {
+                eprintln!("error: cannot read stdin: {e}");
+                return 1;
+            }
+            finish(crate::ledger_feed::spend_stdin(&text))
+        }
+        "ready" => crate::ready::run(&args[1..]),
         "hook-run" => crate::hook::run(&args[1..]),
         "board" if args[1..].iter().any(|a| a == "--html") => board_html(&args[1..]),
         "hook" => match crate::hook::from_argv(&args[1..]) {
@@ -109,6 +150,15 @@ pub fn run(args: &[String], as_mcp: bool) -> i32 {
                 2
             }
             Some(tool) => {
+                // `ledger --json` is the default and is accepted so scripts can say so.
+                let args: Vec<String> = if other == "ledger" {
+                    args.iter()
+                        .filter(|a| a.as_str() != "--json")
+                        .cloned()
+                        .collect()
+                } else {
+                    args.to_vec()
+                };
                 let (argv, host) = if other == "brief" {
                     match split_brief_host(&args[1..]) {
                         Ok(pair) => pair,

@@ -152,14 +152,21 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "libellus_spend",
         group: "ledger",
-        description: "Record tokens and cost you already know for one step. Each call appends; Libellus only adds up.",
+        description: "Record tokens and cost you know for one step; Libellus only adds up. Or, with limit and percent, the usage meter as the owner read it (weekly 87).",
         params: &[
             AGENT,
-            req("task", Kind::Str, "Task slug."),
+            opt("limit", Kind::Str, "Meter: weekly."),
+            opt("percent", Kind::UInt, ""),
+            opt("task", Kind::Str, "Task slug. Required for tokens and cost."),
             opt("step", Kind::Str, "Step slug."),
             opt("model", Kind::Str, ""),
             opt("tokens_in", Kind::UInt, ""),
             opt("tokens_out", Kind::UInt, ""),
+            opt("cache_read", Kind::UInt, ""),
+            opt("cache_write", Kind::UInt, ""),
+            opt("context", Kind::UInt, ""),
+            opt("key", Kind::Str, "A repeat of a key changes nothing."),
+            opt("at", Kind::Str, "UTC time. Default now."),
             opt("cost_micro_usd", Kind::UInt, "Millionths of a US dollar."),
             opt("note", Kind::Str, "One line."),
         ],
@@ -168,11 +175,12 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "libellus_ledger",
         group: "ledger",
-        description: "Totals of tokens and cost, by task. Narrow by agent, task or step. archive moves one agent's ledger aside and starts a fresh one, when spend says it is full.",
+        description: "Spend by agent, task and day, each agent's context size, and when the limit is reached. archive moves one agent's ledger aside when spend says it is full.",
         params: &[
             opt("agent", Kind::Str, "Omit to sum every agent."),
             opt("task", Kind::Str, ""),
             opt("step", Kind::Str, ""),
+            opt("limit", Kind::Str, "Meter. Default: latest."),
             opt("archive", Kind::Bool, "With agent only."),
         ],
         run: ledger_report,
@@ -240,6 +248,7 @@ const ADD_FIELDS: &[Param] = &[
     opt("parent", Kind::Str, "Omit for a project."),
     opt("owner", Kind::Str, "Default: you."),
     one_of("status", false, "", crate::board::STATUSES),
+    opt("waits_on", Kind::Str, ""),
 ];
 
 const SET_FIELDS: &[Param] = &[
@@ -249,6 +258,7 @@ const SET_FIELDS: &[Param] = &[
     opt("parent", Kind::Str, "\"\" makes it a project."),
     opt("owner", Kind::Str, ""),
     opt("outcome", Kind::Str, "One line. \"\" clears it."),
+    opt("waits_on", Kind::Str, "A task id or a line. \"\" clears."),
     opt(
         "evidence",
         Kind::StrList,
@@ -342,7 +352,18 @@ fn note_value(n: &Note, body: bool) -> Value {
 }
 
 fn note_ls(a: &Args) -> Result<Value, String> {
-    let store = Store::open()?;
+    let Some(store) = Store::find()? else {
+        return Ok(Value::obj(vec![
+            ("notes", Value::Array(Vec::new())),
+            ("total", Value::uint(0)),
+            ("offset", Value::uint(0)),
+            ("returned", Value::uint(0)),
+            ("truncated", Value::Bool(false)),
+            ("next_offset", Value::Null),
+            ("next_before_id", Value::Null),
+            ("message", Value::str("no notes yet")),
+        ]));
+    };
     let loaded = note::load_all(&store, a.str("agent").unwrap_or_default())?;
     let all = loaded.notes;
     let keep = |n: &Note| {
