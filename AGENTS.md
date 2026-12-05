@@ -84,12 +84,21 @@ cargo build --release --locked
   the seq counters and every board write. The kernel releases it when the
   holder exits or is killed. Never delete a lock file, and do not add a
   stale-lock rule (pid, age or token): there is no stale lock.
+- `npm/` the npm launcher (`npm/libellus`) and the five platform packages,
+  modelled on Sigillum's; `npm/pack-check.sh` packs them and checks the
+  versions (CI runs it). `server.json` the MCP Registry entry. The version in
+  `Cargo.toml`, `server.json` and every `package.json` moves together
+  (`tests/npm_versions.rs`). `docs/NPM-FIRST-PUBLISH.md` the one-time npm setup.
+- Frontmatter keys this version does not know (notes and board tasks) are
+  kept verbatim on every rewrite and are a `check` warning, never an error
+  (`note::Extra`). Malformed lines and bad values of known keys stay errors.
 - `examples/perf.rs` release timings. `docs/perf/` the recorded numbers.
 - `tests/hostile_input.rs`, `tests/store_integrity.rs`, `tests/cli_and_groups.rs`,
   `tests/note_life.rs`, `tests/ledger_groups.rs`, `tests/promote.rs`,
   `tests/hook.rs`, `tests/agent_ux.rs`, `tests/review4.rs`, `tests/review5.rs`,
   `tests/v130.rs` (batches, the board, the page, doctor, hooks), `tests/stamps.rs`
-  (note stamps, drift, promote's source), `tests/oslock.rs`
+  (note stamps, drift, promote's source), `tests/compat.rs` (unknown keys
+  kept), `tests/oslock.rs`
   (locks across processes, a killed holder, many writers, 1.3 leftovers): the failure
   modes the design avoids. `tests/surface.rs` holds `tools/list` to 9,300
   bytes and the instructions under 600: keep tool and parameter descriptions

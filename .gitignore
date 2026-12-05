@@ -7,3 +7,7 @@ Thumbs.db
 .vscode/
 .idea/
 *.swp
+npm/*/libellus
+npm/*/libellus.exe
+npm/*/libellus-mcp
+npm/*/libellus-mcp.exe

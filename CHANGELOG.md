@@ -1,5 +1,50 @@
 # Changelog
 
+## 1.7.0 (2026-12-06)
+
+Forward compatibility, the rule in Sigillum's `docs/WIRING.md` that every
+tool keeps frontmatter fields it does not recognise, and an npm and MCP
+Registry release.
+
+- **Unknown frontmatter keys are kept.** Libellus 1.5 refused notes carrying
+  the then-new `stamp` key, so every writer had to upgrade at once. Now a
+  note or board task line whose key this version does not know (a lowercase
+  letter, then lowercase letters, digits, `_` or `-`) is read, kept verbatim
+  and in place on every rewrite (resolve, supersede, promote's `promoted`
+  update, every `libellus_plan` op), and covered by the note's stamp like
+  any other line, so editing it is drift. `stamp` is still the last
+  frontmatter line. `libellus check` lists each in a new `warnings` array
+  (`libellus:<agent>/<id>: unknown key <k>, kept`, or `board task <id>:
+  ...`) and still succeeds; doctor's `store_files` check warns and passes.
+  A malformed line (not `key: value`, or a key of another shape), a
+  duplicate key and a bad value of a known key are still errors. Tests:
+  `tests/compat.rs`, `strictness` in `src/note.rs`,
+  `a_task_round_trips_and_parsing_is_strict` in `src/board.rs`.
+- **npm.** `@iron_adamant/libellus` is a launcher exposing the `libellus`
+  and `libellus-mcp` bins; it picks one of five platform packages,
+  `@iron_adamant/libellus-linux-x64`, `-linux-arm64`, `-darwin-x64`,
+  `-darwin-arm64` and `-windows-x64`, through `optionalDependencies`. The
+  layout follows Sigillum's `npm/`. `npm/pack-check.sh` packs all six,
+  checks one version across `Cargo.toml`, `server.json` and every
+  `package.json`, and runs the launcher against the local release binary;
+  CI runs it on every platform. `tests/npm_versions.rs` checks the versions
+  under `cargo test`.
+- **MCP Registry.** `server.json` lists the server as
+  `io.github.IronAdamant/libellus` (the launcher's `mcpName`), started with
+  `npx -y @iron_adamant/libellus mcp`.
+- **Release workflow.** A Linux arm64 build joins the matrix
+  (`libellus-<version>-aarch64-unknown-linux-gnu.tar.gz`). After the GitHub
+  Release, the `npm` job publishes the platform packages then the launcher
+  with `--provenance` (auth: the `NPM_TOKEN` secret if set, else trusted
+  publishing over OIDC), and the `mcp-registry` job waits until npm serves
+  the version, then publishes `server.json` with a pinned, signature-checked
+  `mcp-publisher`. `workflow_dispatch` with a tag reruns only those two jobs
+  against an existing release. `docs/NPM-FIRST-PUBLISH.md` gives the one-time
+  placeholder publish and trusted-publisher setup for the six packages.
+
+Upgrading: 1.6 and earlier refuse a file with an unknown key, so upgrade
+every writer to 1.7 before anything writes a new key.
+
 ## 1.6.0 (2026-12-06)
 
 Sigillum stamps, the Libellus part of Sigillum's `docs/WIRING.md`: a note

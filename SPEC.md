@@ -136,9 +136,23 @@ Libellus writes the keys in the order of this table: `kind`, `status`,
 and `promoted` when set, and `stamp` last, just before the closing `---`.
 Reading accepts any order.
 
-An unknown key, a duplicate key, a bad pointer, a bad tag, a missing field, a
-`created` value that is not `YYYY-MM-DDTHH:MM:SSZ`, or an unclosed frontmatter
-is an error naming the file. A repeated tag is stored once. A note file over
+Unknown keys (since 1.7.0). A frontmatter line whose key this version does not
+know, written by a newer Libellus or another tool, is kept: read as is, kept
+verbatim and in order on every rewrite (resolve, supersede, promote's
+`promoted` update), and covered by the note's stamp like any other line. Each
+is written back just after the known key it followed when read (first, if it
+came first); one whose known key is no longer written goes after the known
+keys. `stamp` stays the last line. `check` lists each in `warnings`
+(`libellus:<agent>/<id>: unknown key <k>, kept`) and still succeeds; doctor's
+`store_files` check warns and passes. An unknown key is a lowercase letter,
+then lowercase letters, digits, `_` or `-`, at most 64 bytes. Libellus 1.6
+and earlier refuse a note with an unknown key, so this rule holds from 1.7.0.
+
+A malformed line (not `key: value`, or an unknown key that is not that
+shape), a duplicate key (known or unknown), a bad value of a known key, a
+bad pointer, a bad tag, a missing field, a `created` value that is not
+`YYYY-MM-DDTHH:MM:SSZ`, or an unclosed frontmatter is an error naming the
+file. A repeated tag is stored once. A note file over
 1 MiB is an error naming the file. The `body` argument is at most 20000 bytes,
 the same cap as every other string argument. Creating an id that exists fails.
 `libellus_get`
@@ -375,9 +389,11 @@ evidence: [adsertio:claim-7, trammel:plan-3/step-2]
 | `outcome` | no | One line, like a resolve outcome |
 | `evidence` | no | Pointers, `tool:reference`, as in notes |
 
-Parsing is as strict as a note: an unknown or repeated key, a bad value, a
-missing field, an open status with `closed` set, or text after the
-frontmatter is an error naming the file. A task file over 64 KiB is an
+Parsing is as strict as a note: a malformed line, a repeated key, a bad
+value of a known key, a missing field, an open status with `closed` set, or
+text after the frontmatter is an error naming the file. An unknown key is
+kept on every rewrite, as in a note, and `check` warns
+(`board task <id>: unknown key <k>, kept`). A task file over 64 KiB is an
 error. `children` cannot be an owner or a writer. The tree is at most 6
 levels deep (a project is level 1). A parent loop or a deeper chain, which
 only a hand edit makes, is an error. A task whose parent is missing (a write
@@ -589,15 +605,17 @@ types, missing required arguments and values outside an `enum` are errors with
   JSON lists `removed`.
   `check` also reads the board and its archive (section 5). A drifted note
   (section 2.1) is not a failure: the success JSON lists the refs of drifted
-  notes in `drifted`.
+  notes in `drifted`. An unknown frontmatter key in a note or a board task
+  (section 2) is not a failure either: `warnings` lists one
+  `<what>: unknown key <k>, kept` line for each.
 - `libellus_doctor` `{fix?}` returns `{ok, checks: [{name, ok, detail,
   fix}]}`: `version` (and platform), `agent` (`LIBELLUS_AGENT`), `store`
   (where, and whether `LIBELLUS_DIR` chose it), `writable` (a probe file
   made and removed with `write_atomic`), `stray_files` (temp files over an
   hour old and 1.3 lock files), `file_system` (warns, and passes, when the
   store is on a network file system, section 1.1), `store_files` (the
-  `check` scan, read-only; drifted notes make it warn, and pass, naming
-  them),
+  `check` scan, read-only; drifted notes and unknown keys make it warn, and
+  pass, naming them),
   `tool_groups` (the AGENTS.md line or the environment variables),
   `mcp_binary` (`libellus-mcp` next to the binary), `relatum` (the promote
   store; none found is ok and says so) and, on Windows, `path_length` (the

@@ -1,8 +1,10 @@
 //! A note: a short markdown file with flat frontmatter, in the same family as
 //! Relatum notes (`kind`, `summary`, `author`, `tags`) plus `status`, `stamp`,
-//! `evidence` pointers and `promoted`. Parsing is strict: an unknown key, a
-//! duplicate key, a bad value or a missing field is an error naming the file.
-//! A damaged note is never skipped or treated as absent.
+//! `evidence` pointers and `promoted`. Parsing is strict about what it knows:
+//! a malformed line, a duplicate key, a bad value of a known key or a missing
+//! field is an error naming the file. A damaged note is never skipped or
+//! treated as absent. A well-formed key this version does not know (written
+//! by a newer tool) is kept verbatim and written back on every rewrite.
 
 use crate::fsx;
 use crate::store::Store;
@@ -13,6 +15,20 @@ use std::path::Path;
 pub const KINDS: &[&str] = &["decision", "dead-end", "question", "finding", "context"];
 pub const STATUSES: &[&str] = &["open", "resolved"];
 pub const MAX_SUMMARY: usize = 200;
+/// The frontmatter keys this version reads.
+const KEYS: &[&str] = &[
+    "kind",
+    "status",
+    "summary",
+    "agent",
+    "created",
+    "seq",
+    "superseded",
+    "evidence",
+    "tags",
+    "promoted",
+    "stamp",
+];
 /// Largest note file we will read. A short note is far smaller than this.
 pub const MAX_NOTE_BYTES: u64 = 1_048_576;
 
@@ -43,6 +59,74 @@ pub struct Note {
     /// True when the file no longer matches its stored stamp: it was changed
     /// outside Libellus. Always false for a note with no stamp.
     pub drifted: bool,
+    /// Frontmatter lines whose key this version does not know, in file order.
+    pub extra: Vec<Extra>,
+}
+
+/// A frontmatter line whose key this version does not know, from a newer
+/// writer. Kept verbatim and written back just after the known key it
+/// followed (`after`, empty when it came first), so the file round-trips.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Extra {
+    pub key: String,
+    pub after: String,
+    pub line: String,
+}
+
+/// A key a newer writer may add: a lowercase letter, then lowercase letters,
+/// digits, `_` or `-`, at most 64 bytes. Anything else is a malformed line.
+fn valid_extra_key(k: &str) -> bool {
+    let mut b = k.bytes();
+    k.len() <= 64
+        && b.next().is_some_and(|c| c.is_ascii_lowercase())
+        && b.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-')
+}
+
+/// Keep `line` (key `k`, after the known key `after`) as an unknown key, or
+/// refuse it as a malformed line.
+pub(crate) fn extra_line(k: &str, line: &str, after: &str) -> Result<Extra, String> {
+    if !valid_extra_key(k) || line.chars().any(|c| c.is_control() && c != '\t') {
+        return Err(format!("bad frontmatter line \"{}\"", fsx::clip(line, 60)));
+    }
+    Ok(Extra {
+        key: k.to_string(),
+        after: after.to_string(),
+        line: line.to_string(),
+    })
+}
+
+/// The frontmatter lines: each known `(key, line)` in order, each followed by
+/// the unknown lines that followed it when read. Unknown lines that came
+/// first lead; those whose key is no longer written go last. Lines carry
+/// their own newline.
+pub(crate) fn weave(known: &[(&str, String)], extra: &[Extra]) -> String {
+    let mut s = String::new();
+    let push = |after: &str, s: &mut String| {
+        for x in extra.iter().filter(|x| x.after == after) {
+            s.push_str(&x.line);
+            s.push('\n');
+        }
+    };
+    push("", &mut s);
+    for (k, line) in known {
+        s.push_str(line);
+        push(k, &mut s);
+    }
+    for x in extra {
+        if !x.after.is_empty() && !known.iter().any(|(k, _)| *k == x.after) {
+            s.push_str(&x.line);
+            s.push('\n');
+        }
+    }
+    s
+}
+
+/// The `unknown key <k>, kept` warnings for one file.
+pub fn extra_warnings(what: &str, extra: &[Extra]) -> Vec<String> {
+    extra
+        .iter()
+        .map(|x| format!("{what}: unknown key {}, kept", x.key))
+        .collect()
 }
 
 /// The pointer to a note, as the swarm's registry and evidence use it.
@@ -189,26 +273,33 @@ impl Note {
     }
 
     fn render_unstamped(&self) -> String {
-        let mut s = String::from("---\n");
-        s.push_str(&format!(
-            "kind: {}\nstatus: {}\nsummary: {}\nagent: {}\ncreated: {}\n",
-            self.kind, self.status, self.summary, self.agent, self.created
-        ));
+        let mut fm: Vec<(&str, String)> = vec![
+            ("kind", format!("kind: {}\n", self.kind)),
+            ("status", format!("status: {}\n", self.status)),
+            ("summary", format!("summary: {}\n", self.summary)),
+            ("agent", format!("agent: {}\n", self.agent)),
+            ("created", format!("created: {}\n", self.created)),
+        ];
         if let Some(seq) = self.seq {
-            s.push_str(&format!("seq: {seq}\n"));
+            fm.push(("seq", format!("seq: {seq}\n")));
         }
         if self.superseded {
-            s.push_str("superseded: true\n");
+            fm.push(("superseded", "superseded: true\n".into()));
         }
         if !self.evidence.is_empty() {
-            s.push_str(&format!("evidence: [{}]\n", self.evidence.join(", ")));
+            fm.push((
+                "evidence",
+                format!("evidence: [{}]\n", self.evidence.join(", ")),
+            ));
         }
         if !self.tags.is_empty() {
-            s.push_str(&format!("tags: [{}]\n", self.tags.join(", ")));
+            fm.push(("tags", format!("tags: [{}]\n", self.tags.join(", "))));
         }
         if let Some(p) = &self.promoted {
-            s.push_str(&format!("promoted: {p}\n"));
+            fm.push(("promoted", format!("promoted: {p}\n")));
         }
+        let mut s = String::from("---\n");
+        s.push_str(&weave(&fm, &self.extra));
         s.push_str("---\n");
         if !self.body.is_empty() {
             s.push('\n');
@@ -237,6 +328,8 @@ impl Note {
         let mut consumed = 4; // "---\n"
                               // Byte range of the `stamp:` line, newline included.
         let mut stamp_line: Option<(usize, usize)> = None;
+        let mut extra: Vec<Extra> = Vec::new();
+        let mut last_known = "";
         for line in lines.by_ref() {
             let start = consumed;
             consumed += line.len() + 1;
@@ -251,26 +344,14 @@ impl Note {
                 .split_once(':')
                 .ok_or_else(|| format!("bad frontmatter line \"{}\"", fsx::clip(line, 60)))?;
             let (k, v) = (k.trim(), v.trim());
-            if ![
-                "kind",
-                "status",
-                "summary",
-                "agent",
-                "created",
-                "seq",
-                "superseded",
-                "evidence",
-                "tags",
-                "promoted",
-                "stamp",
-            ]
-            .contains(&k)
-            {
-                return Err(format!("unknown frontmatter key \"{k}\""));
-            }
-            if fields.iter().any(|(fk, _)| fk == k) {
+            if fields.iter().any(|(fk, _)| fk == k) || extra.iter().any(|x| x.key == k) {
                 return Err(format!("duplicate frontmatter key \"{k}\""));
             }
+            let Some(known) = KEYS.iter().find(|&&kk| kk == k) else {
+                extra.push(extra_line(k, line, last_known)?);
+                continue;
+            };
+            last_known = known;
             if k == "stamp" {
                 stamp_line = Some((start, consumed.min(text.len())));
             }
@@ -369,6 +450,7 @@ impl Note {
             body,
             stamp,
             drifted,
+            extra,
         })
     }
 }
@@ -645,6 +727,7 @@ mod tests {
             body: "Line one.\n\n---\nstill body".into(),
             stamp: None,
             drifted: false,
+            extra: Vec::new(),
         }
     }
 
@@ -706,7 +789,25 @@ mod tests {
             &ok.replace("status: open", "status: open\nstatus: resolved")
         )
         .is_err());
-        assert!(Note::parse("x", &ok.replace("agent: main", "agent: main\ncolour: red")).is_err());
+        // An unknown key from a newer writer is kept, in place, and covered
+        // by the stamp; a malformed line or a repeated unknown key is not.
+        let newer = ok.replace("agent: main", "agent: main\ncolour: red");
+        let kept = Note::parse("x", &newer).unwrap();
+        assert_eq!(kept.extra[0].key, "colour");
+        assert!(kept.drifted);
+        assert_eq!(kept.render(), {
+            let mut n = kept.clone();
+            n.seal()
+        });
+        assert!(kept.render().contains("agent: main\ncolour: red\n"));
+        assert!(Note::parse("x", &kept.render()).is_ok_and(|n| !n.drifted));
+        assert!(Note::parse("x", &ok.replace("agent: main", "agent: main\nColour: red")).is_err());
+        assert!(Note::parse("x", &ok.replace("agent: main", "agent: main\ncolour red")).is_err());
+        assert!(Note::parse(
+            "x",
+            &newer.replace("colour: red", "colour: red\ncolour: blue")
+        )
+        .is_err());
         assert!(Note::parse("x", &ok.replace("trammel:plan-3/step-2", "no pointer")).is_err());
         assert!(Note::parse("x", "no frontmatter").is_err());
         assert!(Note::parse("x", "---\nkind: question\n").is_err());

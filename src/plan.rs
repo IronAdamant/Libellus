@@ -184,6 +184,7 @@ impl Engine {
             outcome: None,
             waits_on: a.waits_on.filter(|w| !w.is_empty()).map(String::from),
             evidence: Vec::new(),
+            extra: Vec::new(),
         };
         self.next_seq += 1;
         self.board.tasks.insert(id.clone(), t);

@@ -50,18 +50,29 @@ account.
 
 ## Install
 
-Download the archive for your platform from the
+With npm (Node 18 or newer). The package is a small launcher; npm installs
+only the prebuilt binary for your platform (Linux x64 and arm64, macOS Intel
+and Apple Silicon, Windows x64). Nothing is compiled, and the launcher has
+no other npm dependencies.
+
+```sh
+npm install -g @iron_adamant/libellus     # puts libellus and libellus-mcp on PATH
+npx -y @iron_adamant/libellus --help      # or run it without installing
+```
+
+Or download the archive for your platform from the
 [latest release](https://github.com/IronAdamant/Libellus/releases/latest):
 
 | Platform | Archive |
 |---|---|
 | Linux x64 | `libellus-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux arm64 | `libellus-<version>-aarch64-unknown-linux-gnu.tar.gz` |
 | macOS Intel | `libellus-<version>-x86_64-apple-darwin.tar.gz` |
 | macOS Apple Silicon | `libellus-<version>-aarch64-apple-darwin.tar.gz` |
 | Windows x64 | `libellus-<version>-x86_64-pc-windows-msvc.zip` |
 
 Each archive holds `libellus` and `libellus-mcp`. Check the download against
-`SHA256SUMS` before you run it. Libellus is not on crates.io or npm.
+`SHA256SUMS` before you run it. Libellus is not on crates.io.
 
 Or build it yourself (Rust 1.83 or newer):
 
@@ -174,6 +185,14 @@ each note's `ref` (`libellus:main/retry-q`) and `stamp`, so a registry can
 record what was written. The hashing is one file copied from Sigillum
 (`src/sigillum_core.rs`), checked by `tests/sigillum_copy.rs`.
 
+A frontmatter key Libellus does not know (written by a newer Libellus or
+another tool) is kept: the note reads as usual, every rewrite (resolve,
+promote) writes the line back unchanged and in place, the stamp covers it
+like any other line, and `check` and `doctor` list it as a warning
+(`unknown key <k>, kept`). Board tasks keep unknown keys the same way. A line
+that is not `key: value`, or a bad value of a key Libellus knows, is still
+an error.
+
 ### The board
 
 The board shows what is waiting (todo), what is running (doing) and what is blocked on what (a task can say `waits_on`: a task id or one line). The compaction brief shows it, so a lead can keep its queue here instead of in a file.
@@ -257,6 +276,22 @@ For Claude Code (`.mcp.json`) or Cursor (`.cursor/mcp.json`):
   }
 }
 ```
+
+Without installing anything first, through npm:
+
+```json
+{
+  "mcpServers": {
+    "libellus": {
+      "command": "npx",
+      "args": ["-y", "@iron_adamant/libellus", "mcp"]
+    }
+  }
+}
+```
+
+Or in Claude Code: `claude mcp add libellus -- npx -y @iron_adamant/libellus mcp`.
+The server is listed in the MCP Registry as `io.github.IronAdamant/libellus`.
 
 Set `LIBELLUS_DIR` only when the host does not start the server inside the
 project.
@@ -422,6 +457,12 @@ there is something to say. Settings: `LIBELLUS_CONTEXT_WARN` (350000) and
 
 ## Upgrading
 
+1.7.0 reads a 1.6 store unchanged. From 1.7.0 on, a note or board task with
+a frontmatter key this version does not know is kept, not refused, so a
+later release that adds a key no longer needs every writer upgraded at once.
+1.6 and earlier still refuse such a file, so upgrade every writer to 1.7
+before anything writes a new key.
+
 1.6.0 reads a 1.5 store unchanged: a note with no `stamp` reads as before and
 gains one on its next write. A note written by 1.6 has a `stamp` line, and
 1.5 refuses a note with an unknown key, so upgrade every writer (CLI, MCP
@@ -451,8 +492,18 @@ cargo build --release --locked
 ```
 
 `Cargo.toml` has no dependencies; `tests/zero_deps.rs` checks that, and
-`Cargo.lock` holds one package. Pushing a tag named `v*` builds the release
-archives and `SHA256SUMS`.
+`Cargo.lock` holds one package. CI also runs `bash npm/pack-check.sh` (after
+the release build, with Node 22): it packs the six npm packages, checks that
+`Cargo.toml`, `server.json` and every `package.json` carry one version, and
+runs the launcher against the local binary. `tests/npm_versions.rs` checks
+the versions with `cargo test` alone.
+
+Pushing a tag named `v*` builds the release archives and `SHA256SUMS`,
+publishes the GitHub Release, publishes the npm packages
+(`@iron_adamant/libellus` and `@iron_adamant/libellus-<platform>`) with
+provenance, and lists `server.json` in the MCP Registry. The first npm
+publish is done by hand: see
+[docs/NPM-FIRST-PUBLISH.md](docs/NPM-FIRST-PUBLISH.md).
 
 ## Licence
 
