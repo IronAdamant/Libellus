@@ -2,7 +2,8 @@
 //!
 //! Relatum is not run and its crate is not copied. This writes the same
 //! markdown Relatum would: flat frontmatter (`kind`, `summary`, `author`,
-//! `updated`, `tags`) and a create-only file under `.swarmnotes/`. The store
+//! `updated`, `tags`, then `source` and `source_stamp`) and a create-only file
+//! under `.swarmnotes/`. The store
 //! is `$SWARMNOTES_DIR`, else the nearest `.swarmnotes/` walking up. Nothing
 //! here creates that folder.
 
@@ -30,9 +31,11 @@ pub fn promote(agent: &str, id: &str, scope: &str) -> Result<Value, String> {
     let kind = relatum_kind(&note)?;
     let root = find_relatum()?;
     let base = id_segments(scope, id)?;
-    let (rel_id, rel_path) = write_relatum(&root, &base, &note, agent, kind)?;
+    let source = note::note_ref(agent, id);
+    let written = write_relatum(&root, &base, &note, agent, kind, &source)?;
+    let (rel_id, rel_path) = (written.id, written.path);
     note.promoted = Some(rel_id.clone());
-    if let Err(e) = fsx::write_atomic(&note_path, note.render().as_bytes(), true) {
+    if let Err(e) = fsx::write_atomic(&note_path, written.note_text.as_bytes(), true) {
         return Err(format!(
             "Relatum note written at {} but the Libellus note at {} was not updated ({e}). promoted is still unset. Remove the Relatum file before retrying, or the retry will choose a new id.",
             rel_path.display(),
@@ -44,6 +47,10 @@ pub fn promote(agent: &str, id: &str, scope: &str) -> Result<Value, String> {
         ("promoted", Value::str(&rel_id)),
         ("relatum_kind", Value::str(kind)),
         ("path", Value::String(rel_path.display().to_string())),
+        ("ref", Value::String(format!("relatum:{rel_id}"))),
+        ("stamp", Value::String(written.stamp)),
+        ("source", Value::String(source)),
+        ("source_stamp", Value::String(written.source_stamp)),
     ]))
 }
 
@@ -186,28 +193,57 @@ fn valid_relatum_segment(seg: &str) -> bool {
     true
 }
 
+/// What `write_relatum` wrote, and the Libellus note text to write next.
+struct Written {
+    id: String,
+    path: PathBuf,
+    /// The `sha256-c1` stamp of the whole Relatum file.
+    stamp: String,
+    /// The Libellus note after promotion, with `promoted` and a fresh stamp.
+    note_text: String,
+    /// That note's stamp, recorded in the Relatum note as `source_stamp`.
+    source_stamp: String,
+}
+
+/// Write the Relatum note under the first free id. For each candidate id the
+/// Libellus note is rendered as it will be after promotion (`promoted` set to
+/// that id), so `source_stamp` is the stamp the Libellus note keeps.
 fn write_relatum(
     root: &Path,
     base: &[String],
     note: &Note,
     author: &str,
     kind: &str,
-) -> Result<(String, PathBuf), String> {
+    source: &str,
+) -> Result<Written, String> {
     if !root.is_dir() {
         return Err("no .swarmnotes/ found. Run `relatum init`, or set SWARMNOTES_DIR".into());
     }
-    let bytes = render_relatum(note, author, kind).into_bytes();
     for n in 1..1000u32 {
         let segs = suffixed(base, n);
         let rel_id = segs.join("/");
+        let mut after = note.clone();
+        after.promoted = Some(rel_id.clone());
+        let note_text = after.seal();
+        let source_stamp = after.stamp.unwrap_or_default();
+        let text = render_relatum(note, author, kind, source, &source_stamp);
+        let bytes = text.as_bytes();
         let rel = fsx::join_child(root, &segs.iter().map(String::as_str).collect::<Vec<_>>())?;
         let path = rel.with_extension("md");
         let parent = path
             .parent()
             .ok_or_else(|| format!("{} has no parent folder", path.display()))?;
         ensure_dir(parent)?;
-        match fsx::write_atomic(&path, &bytes, false) {
-            Ok(()) => return Ok((rel_id, path)),
+        match fsx::write_atomic(&path, bytes, false) {
+            Ok(()) => {
+                return Ok(Written {
+                    id: rel_id,
+                    path,
+                    stamp: note::c1_stamp(&text),
+                    note_text,
+                    source_stamp,
+                })
+            }
             Err(e) if e.contains("already exists") => continue,
             Err(e) => return Err(format!("Relatum note \"{rel_id}\" not written: {e}")),
         }
@@ -249,7 +285,13 @@ fn relatum_summary(summary: &str) -> String {
     }
 }
 
-fn render_relatum(note: &Note, author: &str, kind: &str) -> String {
+fn render_relatum(
+    note: &Note,
+    author: &str,
+    kind: &str,
+    source: &str,
+    source_stamp: &str,
+) -> String {
     let mut s = String::from("---\n");
     s.push_str(&format!(
         "kind: {kind}\nsummary: {}\nauthor: {author}\nupdated: {}\n",
@@ -259,6 +301,7 @@ fn render_relatum(note: &Note, author: &str, kind: &str) -> String {
     if !note.tags.is_empty() {
         s.push_str(&format!("tags: [{}]\n", note.tags.join(", ")));
     }
+    s.push_str(&format!("source: {source}\nsource_stamp: {source_stamp}\n"));
     s.push_str("---\n\n");
     let mut body = if note.body.trim().is_empty() {
         note.summary.clone()
@@ -312,6 +355,8 @@ mod tests {
             seq: None,
             superseded: false,
             body: String::new(),
+            stamp: None,
+            drifted: false,
         };
         assert!(relatum_kind(&note).is_err());
         note.status = "resolved".into();

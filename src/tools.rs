@@ -63,7 +63,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "libellus_note",
         group: "core",
-        description: "Write private notes as you work: decisions, dead ends, findings, open questions. Pass notes to write several in one call; one bad note writes nothing. A taken id fails.",
+        description: "Write private notes as you work: decisions, dead ends, findings, open questions. Pass notes to write several in one call; one bad note writes nothing. A taken id fails. Replies carry ref and stamp.",
         params: &[
             AGENT,
             opt(
@@ -97,7 +97,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "libellus_get",
         group: "core",
-        description: "Read one of your notes in full, by id.",
+        description: "Read one of your notes in full, by id. drifted: edited outside Libellus.",
         params: &[AGENT, NOTE_ID],
         run: note_get,
     },
@@ -150,7 +150,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "libellus_promote",
         group: "core",
-        description: "Share one note with the swarm: write it into Relatum and record the new id. Resolve an open question first. A repeat call writes nothing.",
+        description: "Share one note with the swarm: write it into Relatum with its source, record the new id, return its ref and stamp. Resolve an open question first. A repeat call writes nothing.",
         params: &[
             AGENT,
             NOTE_ID,
@@ -296,6 +296,7 @@ fn note_get(a: &Args) -> Result<Value, String> {
 pub fn note_full(n: &Note) -> Value {
     let mut p = vec![
         ("id", Value::str(&n.id)),
+        ("ref", Value::String(note::note_ref(&n.agent, &n.id))),
         ("kind", Value::str(&n.kind)),
         ("status", Value::str(&n.status)),
         ("summary", Value::str(&n.summary)),
@@ -320,7 +321,19 @@ pub fn note_full(n: &Note) -> Value {
     if let Some(pr) = &n.promoted {
         p.push(("promoted", Value::str(pr)));
     }
+    push_stamp(&mut p, n);
     Value::obj(p)
+}
+
+/// `stamp` when the note has one, and `drifted: true` when the file no
+/// longer matches it. A note with no stamp reads as it did before 1.6.0.
+fn push_stamp(p: &mut Vec<(&'static str, Value)>, n: &Note) {
+    if let Some(stamp) = &n.stamp {
+        p.push(("stamp", Value::str(stamp)));
+        if n.drifted {
+            p.push(("drifted", Value::Bool(true)));
+        }
+    }
 }
 
 fn note_value(n: &Note, body: bool) -> Value {
@@ -346,6 +359,7 @@ fn note_value(n: &Note, body: bool) -> Value {
     if let Some(pr) = &n.promoted {
         p.push(("promoted", Value::str(pr)));
     }
+    push_stamp(&mut p, n);
     if body {
         let (text, cut) = if n.body.chars().count() > 4000 {
             (n.body.chars().take(4000).collect(), true)
@@ -491,6 +505,8 @@ fn cursor_rank(all: &[Note], cursor: &str) -> Result<usize, String> {
         seq,
         superseded: false,
         body: String::new(),
+        stamp: None,
+        drifted: false,
     });
     note::sort_notes(&mut merged);
     Ok(merged

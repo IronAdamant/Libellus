@@ -1,5 +1,46 @@
 # Changelog
 
+## 1.6.0 (2026-12-06)
+
+Sigillum stamps, the Libellus part of Sigillum's `docs/WIRING.md`: a note
+can say whether it changed since it was written, and a promoted note says
+where it came from.
+
+- **Every note is stamped.** Each write Libellus makes to a note (create,
+  resolve, supersede and the `promoted` update) writes `stamp:` as the last
+  frontmatter line: the Sigillum `sha256-c1` stamp of the file with that line
+  removed. A note with no stamp (written before 1.6.0) reads as before and
+  gains one on its next write. A `stamp` that is not a `sha256-c1` stamp is an
+  error naming the file. Tests: `a_new_note_is_stamped_and_the_reply_says_where_and_what`,
+  `resolve_stamps_again_and_returns_the_new_stamp`,
+  `a_note_with_no_stamp_reads_as_before_and_a_bad_stamp_is_an_error`, and
+  `stamp_is_the_last_frontmatter_line_and_covers_the_rest` in `src/note.rs`.
+- **Drift.** `libellus_get` and `libellus_ls` (and their CLI) return each
+  note's `stamp`, and `"drifted": true` when the file was changed outside
+  Libellus. The brief adds one `Drifted:` line naming those notes (and
+  `drifted` in its JSON). `libellus check` lists them in `drifted` and still
+  succeeds; doctor's `store_files` check warns and passes. A CRLF save or
+  trailing spaces do not drift: c1 ignores them. Test:
+  `a_hand_edit_shows_as_drifted_everywhere_but_a_crlf_save_does_not`.
+- **Refs in replies.** `libellus_note` and `libellus_resolve` (single and
+  batch) return each note's `ref` (`libellus:<agent>/<id>`) and `stamp`;
+  `libellus_get` returns `ref` too.
+- **Promote records its source.** The Relatum note gets `source:
+  libellus:<agent>/<id>` and `source_stamp:`, the Libellus note's stamp after
+  promotion. The reply adds `ref` (`relatum:<new id>`), `stamp` (the
+  `sha256-c1` stamp of the whole Relatum file), `source` and `source_stamp`.
+  Relatum needs the release that accepts `source` and `source_stamp`. Test:
+  `promote_records_source_and_returns_the_relatum_ref_and_stamp`.
+- `src/sigillum_core.rs` is a verbatim copy of Sigillum 0.2.0's core, std
+  only. `tests/sigillum_copy.rs` checks its stamp against
+  `tests/sigillum/core-stamps.txt` and runs Sigillum's conformance vectors
+  with this crate's JSON reader.
+- `tests/surface.rs` budget for `tools/list` raised from 9,200 to 9,300 bytes
+  for the new words in four tool descriptions.
+
+Upgrading: a 1.5 binary refuses a note with a `stamp` line, so upgrade every
+writer first.
+
 ## 1.5.0 (2026-11-29)
 
 From a field report: the weekly limit ran out with twelve agents mid-work and

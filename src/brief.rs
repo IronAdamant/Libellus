@@ -226,6 +226,14 @@ pub fn run(a: &Args) -> Result<Value, String> {
     for line in &spend_watch {
         text.push_str(&format!("\nSpend: {line}\n"));
     }
+    let drifted: Vec<&str> = notes
+        .iter()
+        .filter(|n| n.drifted)
+        .map(|n| n.id.as_str())
+        .collect();
+    if let Some(line) = drifted_line(&drifted) {
+        text.push_str(&format!("\n{line}\n"));
+    }
     for warning in loaded.warnings.iter().chain(ledger_warnings.iter()) {
         text.push_str(&format!("\nWarning: {warning}\n"));
     }
@@ -304,6 +312,12 @@ pub fn run(a: &Args) -> Result<Value, String> {
             Value::Array(spend_watch.iter().map(Value::str).collect()),
         ));
     }
+    if !drifted.is_empty() {
+        pairs.push((
+            "drifted".to_string(),
+            Value::Array(drifted.iter().map(|id| Value::str(*id)).collect()),
+        ));
+    }
     if let Some(b) = board_value {
         pairs.push(("board".to_string(), b));
     }
@@ -322,6 +336,25 @@ pub fn run(a: &Args) -> Result<Value, String> {
         ));
     }
     Ok(Value::Object(pairs))
+}
+
+/// Most drifted ids named in the brief's one line.
+const DRIFT_IDS: usize = 10;
+
+/// One line naming the notes changed outside Libellus, or none.
+fn drifted_line(ids: &[&str]) -> Option<String> {
+    if ids.is_empty() {
+        return None;
+    }
+    let shown = ids[..ids.len().min(DRIFT_IDS)].join(", ");
+    let more = if ids.len() > DRIFT_IDS {
+        format!(" and {} more", ids.len() - DRIFT_IDS)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "Drifted: {shown}{more} changed outside Libellus since its last write."
+    ))
 }
 
 fn cap_hint(mut err: String, agent: &str) -> String {

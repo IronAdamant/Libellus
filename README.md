@@ -163,6 +163,17 @@ resolved. To mark a decision as replaced, resolve it with `--supersede`, or
 with an outcome that starts `SUPERSEDED:` or `REVERSED:`. Evidence is a
 pointer such as `trammel:plan-3/step-2`, not a copy of the proof.
 
+Every note Libellus writes carries a `stamp`: the
+[Sigillum](https://github.com/IronAdamant/Sigillum) `sha256-c1` stamp of the
+file without that line. If someone edits the file by hand, `get` and `ls` say
+`"drifted": true`, the brief names it in one line, and `check` and `doctor`
+list it as a warning. Line endings and trailing spaces are not a change, so a
+CRLF save on Windows does not drift. The note is still read as written; the
+next resolve or promote stamps it again. Replies to `note` and `resolve` give
+each note's `ref` (`libellus:main/retry-q`) and `stamp`, so a registry can
+record what was written. The hashing is one file copied from Sigillum
+(`src/sigillum_core.rs`), checked by `tests/sigillum_copy.rs`.
+
 ### The board
 
 The board shows what is waiting (todo), what is running (doing) and what is blocked on what (a task can say `waits_on`: a task id or one line). The compaction brief shows it, so a lead can keep its queue here instead of in a file.
@@ -253,12 +264,12 @@ project.
 | Tool | Group | Does |
 |---|---|---|
 | `libellus_note` | core | Write a note, or up to 50 in one call (`notes`). Never overwrites an existing one. |
-| `libellus_get` | core | Read one note, including its body. |
+| `libellus_get` | core | Read one note, including its body, its `stamp`, and `drifted` when it was edited outside Libellus. |
 | `libellus_resolve` | core | Mark a note resolved with a one-line outcome, or up to 50 (`items`). `supersede` marks it replaced. |
 | `libellus_ls` | core | List your notes. Page with `before_id`: pass back `next_before_id`. |
 | `libellus_brief` | core | The compaction brief, with your open board tasks. Still returns the notes if the ledger or board cannot be read. |
 | `libellus_doctor` | core | Diagnose the setup and read every note, ledger and board file for damage; each failing check says how to fix it. `fix` clears old temp files and 1.3 lock files. |
-| `libellus_promote` | core | Copy a note into Relatum and record its Relatum id. |
+| `libellus_promote` | core | Copy a note into Relatum (with `source` and `source_stamp`) and record its Relatum id. Returns the Relatum `ref` and `stamp`. |
 | `libellus_spend` | ledger | Record tokens and cost for a step. Refuses once the ledger would pass 32 MiB. |
 | `libellus_ledger` | ledger | Totals, by task, by step, or across every agent. `archive: true` (with `agent`) moves that ledger into `archive/` and starts a fresh one. |
 | `libellus_plan` | board | Change the board: up to 100 add, set and remove ops, or an outline, in one call. All or nothing. |
@@ -274,7 +285,7 @@ is a CLI command too: it reads every file and exits 1 on damage.
 
 The tool definitions are kept short, because a host sends them to the model
 on every turn: `tests/surface.rs` holds the whole `tools/list` result to
-8,500 bytes and the server instructions to under 600. The detail lives here
+9,300 bytes and the server instructions to under 600. The detail lives here
 and in [SPEC.md](SPEC.md); error messages say what to fix.
 
 ### Run the brief automatically
@@ -410,6 +421,12 @@ there is something to say. Settings: `LIBELLUS_CONTEXT_WARN` (350000) and
 `tokens_in + tokens_out + cache_write`; reading the cache again is left out.
 
 ## Upgrading
+
+1.6.0 reads a 1.5 store unchanged: a note with no `stamp` reads as before and
+gains one on its next write. A note written by 1.6 has a `stamp` line, and
+1.5 refuses a note with an unknown key, so upgrade every writer (CLI, MCP
+server and hooks) first. Relatum must accept `source` and `source_stamp`
+before a promoted note passes its lint.
 
 1.5.0 reads a 1.4 store unchanged. Once a ledger holds a line with one of the
 new fields (`cache_read`, `cache_write`, `context`, `key`), or a task has

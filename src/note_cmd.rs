@@ -55,11 +55,13 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
             a.list("tags").iter().map(|s| s.to_string()).collect(),
         )?;
         let seq = crate::seq::alloc_seqs(store, agent, 1)?;
-        let (id, status) = write_new(&notes_dir, agent, &new, seq)?;
+        let (id, status, stamp) = write_new(&notes_dir, agent, &new, seq)?;
         return Ok(Value::obj(vec![
+            ("ref", Value::String(note::note_ref(agent, &id))),
             ("id", Value::String(id)),
             ("kind", Value::String(new.kind)),
             ("status", Value::String(status)),
+            ("stamp", Value::String(stamp)),
         ]));
     };
     if let Some(extra) = SINGLE.iter().find(|k| a.has(k)) {
@@ -111,9 +113,17 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
     }
     let first = crate::seq::alloc_seqs(store, agent, batch.len() as u64)?;
     let mut written = Vec::new();
+    let mut rows = Vec::new();
     for (i, new) in batch.iter().enumerate() {
         match write_new(&notes_dir, agent, new, first + i as u64) {
-            Ok((id, _)) => written.push(id),
+            Ok((id, _, stamp)) => {
+                rows.push(Value::obj(vec![
+                    ("id", Value::str(&id)),
+                    ("ref", Value::String(note::note_ref(agent, &id))),
+                    ("stamp", Value::String(stamp)),
+                ]));
+                written.push(id);
+            }
             Err(e) => return Err(partial("notes", "written", &written, i, batch.len(), &e)),
         }
     }
@@ -123,6 +133,7 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
             "ids",
             Value::Array(written.into_iter().map(Value::String).collect()),
         ),
+        ("notes", Value::Array(rows)),
     ]))
 }
 
@@ -212,7 +223,7 @@ fn write_new(
     agent: &str,
     new: &NewNote,
     seq: u64,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, String), String> {
     let attempts: u32 = if new.id.is_some() { 1 } else { 999 };
     for ntry in 1..=attempts {
         let id = match &new.id {
@@ -224,7 +235,7 @@ fn write_new(
             fsx::make_private_dir(dir)?;
         }
         fsx::refuse_special(&path)?;
-        let n = Note {
+        let mut n = Note {
             id: id.clone(),
             kind: new.kind.clone(),
             status: new.status.clone(),
@@ -237,9 +248,12 @@ fn write_new(
             seq: Some(seq),
             superseded: false,
             body: new.body.clone(),
+            stamp: None,
+            drifted: false,
         };
-        match fsx::write_atomic(&path, n.render().as_bytes(), false) {
-            Ok(()) => return Ok((id, n.status)),
+        let text = n.seal();
+        match fsx::write_atomic(&path, text.as_bytes(), false) {
+            Ok(()) => return Ok((id, n.status, n.stamp.unwrap_or_default())),
             Err(e) if new.id.is_none() && e.contains("already exists") => continue,
             Err(e) if e.contains("already exists") => {
                 return Err(format!(
@@ -314,7 +328,12 @@ pub fn resolve(a: &Args) -> Result<Value, String> {
         let supersede = field(item, "supersede").and_then(Value::as_bool);
         match resolve_one(&store, agent, id, outcome, supersede) {
             Ok(n) => {
-                let mut row = vec![("id", Value::str(&n.id)), ("status", Value::str(&n.status))];
+                let mut row = vec![
+                    ("id", Value::str(&n.id)),
+                    ("ref", Value::String(note::note_ref(agent, &n.id))),
+                    ("status", Value::str(&n.status)),
+                    ("stamp", Value::str(n.stamp.as_deref().unwrap_or_default())),
+                ];
                 if n.superseded {
                     row.push(("superseded", Value::Bool(true)));
                 }
@@ -364,7 +383,8 @@ fn resolve_one(
         n.superseded = true;
     }
     n.body = note::append_outcome(&n.body, outcome);
-    fsx::write_atomic(&path, n.render().as_bytes(), true)
+    let text = n.seal();
+    fsx::write_atomic(&path, text.as_bytes(), true)
         .map_err(|e| format!("note \"{id}\" not updated: {e}"))?;
     Ok(n)
 }

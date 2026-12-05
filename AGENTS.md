@@ -16,6 +16,9 @@ same program). Read `SPEC.md` for the format and `README.md` for what is built.
 - A damaged store is an error. Never read it as empty, never reset it.
 - Ids, agent names and evidence paths are validated. Do not build a path from
   user input without `fsx::join_id`, `fsx::join_child` or `fsx::project_file`.
+- Every note write renders with `Note::seal` (or `render`), so the file gets a
+  fresh `stamp`. `src/sigillum_core.rs` is a verbatim copy from Sigillum: do
+  not edit it, not even by `cargo fmt`.
 - Writes go through `fsx::write_atomic`. New notes, and a new Relatum note on
   promote, use `overwrite = false`. Resolve and the `promoted` update use
   `overwrite = true` only on that note's own file.
@@ -48,6 +51,10 @@ cargo build --release --locked
 
 - `src/json.rs` bounded JSON. `src/fsx.rs` atomic writes, path and slug guards.
   `src/reap.rs` old temp files and 1.3 lock files. `src/seq.rs` the note sequence.
+  `src/sigillum_core.rs` SHA-256 and Sigillum stamps: a verbatim copy of
+  Sigillum's core. Never edit it (`tests/sigillum_copy.rs` checks its stamp
+  against `tests/sigillum/core-stamps.txt` and runs `tests/sigillum/vectors.json`);
+  to update, copy the file and both test files from a newer Sigillum release.
   `src/oslock.rs` operating-system file locks (flock, LockFileEx) and the
   network file system probe; std only and self-contained, so it can be
   copied into another crate.
@@ -81,9 +88,10 @@ cargo build --release --locked
 - `tests/hostile_input.rs`, `tests/store_integrity.rs`, `tests/cli_and_groups.rs`,
   `tests/note_life.rs`, `tests/ledger_groups.rs`, `tests/promote.rs`,
   `tests/hook.rs`, `tests/agent_ux.rs`, `tests/review4.rs`, `tests/review5.rs`,
-  `tests/v130.rs` (batches, the board, the page, doctor, hooks), `tests/oslock.rs`
+  `tests/v130.rs` (batches, the board, the page, doctor, hooks), `tests/stamps.rs`
+  (note stamps, drift, promote's source), `tests/oslock.rs`
   (locks across processes, a killed holder, many writers, 1.3 leftovers): the failure
-  modes the design avoids. `tests/surface.rs` holds `tools/list` to 8,500
+  modes the design avoids. `tests/surface.rs` holds `tools/list` to 9,300
   bytes and the instructions under 600: keep tool and parameter descriptions
   short; batch item fields carry no description.
   Keep them passing.
