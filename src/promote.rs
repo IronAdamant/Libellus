@@ -357,6 +357,7 @@ mod tests {
             body: String::new(),
             stamp: None,
             drifted: false,
+            extra: Vec::new(),
         };
         assert!(relatum_kind(&note).is_err());
         note.status = "resolved".into();

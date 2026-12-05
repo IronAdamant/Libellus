@@ -65,6 +65,8 @@ pub struct Task {
     /// What this task waits on: a task id or a line of text. Added in 1.5.0.
     pub waits_on: Option<String>,
     pub evidence: Vec<String>,
+    /// Frontmatter lines whose key this version does not know. Kept verbatim.
+    pub extra: Vec<note::Extra>,
 }
 
 /// An agent name the board accepts as an owner or a writer.
@@ -110,39 +112,50 @@ const KEYS: &[&str] = &[
 
 impl Task {
     pub fn render(&self) -> String {
-        let mut s = String::from("---\n");
-        s.push_str(&format!("title: {}\n", self.title));
-        s.push_str(&format!("status: {}\n", self.status));
-        if self.parent.is_empty() {
-            s.push_str("parent:\n");
-        } else {
-            s.push_str(&format!("parent: {}\n", self.parent));
-        }
-        s.push_str(&format!(
-            "owner: {}\ncreated: {}\nupdated: {}\nupdated_by: {}\nseq: {}\n",
-            self.owner, self.created, self.updated, self.updated_by, self.seq
-        ));
+        let mut fm: Vec<(&str, String)> = vec![
+            ("title", format!("title: {}\n", self.title)),
+            ("status", format!("status: {}\n", self.status)),
+            (
+                "parent",
+                if self.parent.is_empty() {
+                    "parent:\n".to_string()
+                } else {
+                    format!("parent: {}\n", self.parent)
+                },
+            ),
+            ("owner", format!("owner: {}\n", self.owner)),
+            ("created", format!("created: {}\n", self.created)),
+            ("updated", format!("updated: {}\n", self.updated)),
+            ("updated_by", format!("updated_by: {}\n", self.updated_by)),
+            ("seq", format!("seq: {}\n", self.seq)),
+        ];
         if let Some(c) = &self.closed {
-            s.push_str(&format!("closed: {c}\n"));
+            fm.push(("closed", format!("closed: {c}\n")));
         }
         if let Some(c) = &self.closed_by {
-            s.push_str(&format!("closed_by: {c}\n"));
+            fm.push(("closed_by", format!("closed_by: {c}\n")));
         }
         if let Some(o) = &self.outcome {
-            s.push_str(&format!("outcome: {o}\n"));
+            fm.push(("outcome", format!("outcome: {o}\n")));
         }
         if let Some(w) = &self.waits_on {
-            s.push_str(&format!("waits_on: {w}\n"));
+            fm.push(("waits_on", format!("waits_on: {w}\n")));
         }
         if !self.evidence.is_empty() {
-            s.push_str(&format!("evidence: [{}]\n", self.evidence.join(", ")));
+            fm.push((
+                "evidence",
+                format!("evidence: [{}]\n", self.evidence.join(", ")),
+            ));
         }
+        let mut s = String::from("---\n");
+        s.push_str(&note::weave(&fm, &self.extra));
         s.push_str("---\n");
         s
     }
 
-    /// Strict, like a note: an unknown or repeated key, a bad value, a
-    /// missing field, or text after the frontmatter is an error.
+    /// Strict, like a note: a malformed line, a repeated key, a bad value of
+    /// a known key, a missing field, or text after the frontmatter is an
+    /// error. A well-formed unknown key is kept (see `note::Extra`).
     pub fn parse(id: &str, text: &str) -> Result<Task, String> {
         let unix;
         let text = if text.contains("\r\n") {
@@ -156,6 +169,8 @@ impl Task {
             return Err("does not start with a --- frontmatter line".into());
         }
         let mut fields: Vec<(String, String)> = Vec::new();
+        let mut extra: Vec<note::Extra> = Vec::new();
+        let mut last_known = "";
         let mut closed = false;
         for line in lines.by_ref() {
             if line == "---" {
@@ -169,12 +184,14 @@ impl Task {
                 .split_once(':')
                 .ok_or_else(|| format!("bad frontmatter line \"{}\"", fsx::clip(line, 60)))?;
             let (k, v) = (k.trim(), v.trim());
-            if !KEYS.contains(&k) {
-                return Err(format!("unknown frontmatter key \"{k}\""));
-            }
-            if fields.iter().any(|(fk, _)| fk == k) {
+            if fields.iter().any(|(fk, _)| fk == k) || extra.iter().any(|x| x.key == k) {
                 return Err(format!("duplicate frontmatter key \"{k}\""));
             }
+            let Some(known) = KEYS.iter().find(|&&kk| kk == k) else {
+                extra.push(note::extra_line(k, line, last_known)?);
+                continue;
+            };
+            last_known = known;
             fields.push((k.to_string(), v.to_string()));
         }
         if !closed {
@@ -285,6 +302,7 @@ impl Task {
             outcome,
             waits_on,
             evidence,
+            extra,
         })
     }
 }
@@ -777,6 +795,7 @@ mod tests {
             outcome: None,
             waits_on: None,
             evidence: vec!["adsertio:c-1".into()],
+            extra: Vec::new(),
         }
     }
 
@@ -788,7 +807,23 @@ mod tests {
         assert_eq!(Task::parse("b", &d.render()).unwrap(), d);
         let ok = t.render();
         assert!(Task::parse("a", &ok.replace("status: todo", "status: maybe")).is_err());
-        assert!(Task::parse("a", &ok.replace("owner: main", "owner: main\ncolour: red")).is_err());
+        // An unknown key from a newer writer is kept in place; a malformed
+        // line or a repeated unknown key is still an error.
+        let newer = ok.replace("owner: main", "owner: main\ncolour: red");
+        let kept = Task::parse("a", &newer).unwrap();
+        assert_eq!(kept.extra.len(), 1);
+        assert_eq!(kept.render(), newer);
+        assert!(Task::parse(
+            "a",
+            &ok.replace("owner: main", "owner: main\nColour Red: x")
+        )
+        .is_err());
+        assert!(Task::parse("a", &ok.replace("owner: main", "owner: main\nno colon")).is_err());
+        assert!(Task::parse(
+            "a",
+            &newer.replace("colour: red", "colour: red\ncolour: blue")
+        )
+        .is_err());
         assert!(Task::parse("a", &format!("{ok}body\n")).is_err());
         assert!(Task::parse("a", &ok.replace("parent:\n", "")).is_err());
         assert!(Task::parse("a", &ok.replace("parent:\n", "parent: a\n")).is_err());

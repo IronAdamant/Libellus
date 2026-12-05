@@ -507,6 +507,7 @@ fn cursor_rank(all: &[Note], cursor: &str) -> Result<usize, String> {
         body: String::new(),
         stamp: None,
         drifted: false,
+        extra: Vec::new(),
     });
     note::sort_notes(&mut merged);
     Ok(merged

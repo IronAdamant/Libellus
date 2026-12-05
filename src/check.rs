@@ -13,6 +13,9 @@ pub struct Scan {
     /// Notes changed outside Libellus since their stamp. Still readable, so
     /// a warning and never a failure.
     pub drifted: Vec<String>,
+    /// Unknown frontmatter keys from a newer writer: kept, so a warning and
+    /// never a failure. `<what>: unknown key <k>, kept`.
+    pub warnings: Vec<String>,
     pub strays: Vec<String>,
     pub board_tasks: usize,
     pub archived_projects: usize,
@@ -60,6 +63,15 @@ pub fn run() -> Result<Value, String> {
             Value::Array(scan.drifted.iter().map(Value::str).collect()),
         ),
         (
+            "warnings",
+            Value::Array(
+                scan.warnings
+                    .iter()
+                    .map(|s| Value::str(fsx::clip(s, 300)))
+                    .collect(),
+            ),
+        ),
+        (
             "stray_temp_files",
             Value::Array(
                 scan.strays
@@ -77,6 +89,7 @@ pub fn scan(store: &Store) -> Result<Scan, String> {
     let mut agents = Vec::new();
     let mut problems = Vec::new();
     let mut drifted = Vec::new();
+    let mut warnings = Vec::new();
     let mut strays = Vec::new();
     for agent in store.agents()? {
         let loaded = match note::load_all(store, &agent) {
@@ -94,6 +107,12 @@ pub fn scan(store: &Store) -> Result<Scan, String> {
                 .filter(|n| n.drifted)
                 .map(|n| crate::note::note_ref(&agent, &n.id)),
         );
+        for n in &loaded.notes {
+            warnings.extend(note::extra_warnings(
+                &note::note_ref(&agent, &n.id),
+                &n.extra,
+            ));
+        }
         let ledger_read = match ledger::read(store, &agent) {
             Ok(r) => r,
             Err(e) => {
@@ -118,7 +137,7 @@ pub fn scan(store: &Store) -> Result<Scan, String> {
         ]));
         find_temps(&store.agent_dir(&agent)?, &mut strays);
     }
-    let (board_tasks, archived_projects) = check_board(store, &mut problems);
+    let (board_tasks, archived_projects) = check_board(store, &mut problems, &mut warnings);
     if let Ok(dir) = crate::board::board_dir(store) {
         find_temps(&dir, &mut strays);
     }
@@ -126,6 +145,7 @@ pub fn scan(store: &Store) -> Result<Scan, String> {
         agents,
         problems,
         drifted,
+        warnings,
         strays,
         board_tasks,
         archived_projects,
@@ -134,7 +154,11 @@ pub fn scan(store: &Store) -> Result<Scan, String> {
 
 /// Damaged task files, orphans, a closed task with an open child, a closed
 /// project that was not archived, a damaged counter or archive.
-fn check_board(store: &Store, problems: &mut Vec<String>) -> (usize, usize) {
+fn check_board(
+    store: &Store,
+    problems: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> (usize, usize) {
     use crate::board::{self, is_open};
     let live = match board::load(store) {
         Ok(b) => b,
@@ -148,6 +172,7 @@ fn check_board(store: &Store, problems: &mut Vec<String>) -> (usize, usize) {
     ids.sort();
     for id in ids {
         let t = &live.tasks[id];
+        warnings.extend(note::extra_warnings(&format!("board task {id}"), &t.extra));
         if is_open(&t.status) {
             continue;
         }

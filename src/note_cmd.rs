@@ -250,6 +250,7 @@ fn write_new(
             body: new.body.clone(),
             stamp: None,
             drifted: false,
+            extra: Vec::new(),
         };
         let text = n.seal();
         match fsx::write_atomic(&path, text.as_bytes(), false) {
