@@ -26,6 +26,7 @@ pub mod promote;
 pub mod ready;
 pub mod reap;
 pub mod seq;
+pub mod sigillum_core;
 pub mod store;
 pub mod tool;
 pub mod tools;

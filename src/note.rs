@@ -1,5 +1,5 @@
 //! A note: a short markdown file with flat frontmatter, in the same family as
-//! Relatum notes (`kind`, `summary`, `author`, `tags`) plus `status`,
+//! Relatum notes (`kind`, `summary`, `author`, `tags`) plus `status`, `stamp`,
 //! `evidence` pointers and `promoted`. Parsing is strict: an unknown key, a
 //! duplicate key, a bad value or a missing field is an error naming the file.
 //! A damaged note is never skipped or treated as absent.
@@ -37,6 +37,26 @@ pub struct Note {
     /// Set when a resolved note was marked replaced.
     pub superseded: bool,
     pub body: String,
+    /// The stored `stamp` (`sha256-c1:...`). Absent on notes written before
+    /// 1.6.0 until their next write.
+    pub stamp: Option<String>,
+    /// True when the file no longer matches its stored stamp: it was changed
+    /// outside Libellus. Always false for a note with no stamp.
+    pub drifted: bool,
+}
+
+/// The pointer to a note, as the swarm's registry and evidence use it.
+pub fn note_ref(agent: &str, id: &str) -> String {
+    format!("libellus:{agent}/{id}")
+}
+
+/// The `sha256-c1` stamp of text. Every `String` is UTF-8, so this cannot fail.
+pub fn c1_stamp(text: &str) -> String {
+    use crate::sigillum_core::{hash, Scheme};
+    match hash(text.as_bytes(), Scheme::C1) {
+        Ok(s) => s.to_string(),
+        Err(_) => unreachable!("a str is valid UTF-8"),
+    }
 }
 
 /// Evidence pointers name where proof lives instead of copying it:
@@ -150,7 +170,25 @@ pub fn load_one(store: &Store, agent: &str, id: &str) -> Result<Note, String> {
 }
 
 impl Note {
+    /// The file text with a fresh `stamp` as the last frontmatter line. The
+    /// stamp is the `sha256-c1` stamp of this same text without that line.
     pub fn render(&self) -> String {
+        let plain = self.render_unstamped();
+        let stamp = c1_stamp(&plain);
+        stamp_into(&plain, &stamp)
+    }
+
+    /// Render for a write and record the new stamp on this note.
+    pub fn seal(&mut self) -> String {
+        let plain = self.render_unstamped();
+        let stamp = c1_stamp(&plain);
+        let text = stamp_into(&plain, &stamp);
+        self.stamp = Some(stamp);
+        self.drifted = false;
+        text
+    }
+
+    fn render_unstamped(&self) -> String {
         let mut s = String::from("---\n");
         s.push_str(&format!(
             "kind: {}\nstatus: {}\nsummary: {}\nagent: {}\ncreated: {}\n",
@@ -197,7 +235,10 @@ impl Note {
         let mut fields: Vec<(String, String)> = Vec::new();
         let mut closed = false;
         let mut consumed = 4; // "---\n"
+                              // Byte range of the `stamp:` line, newline included.
+        let mut stamp_line: Option<(usize, usize)> = None;
         for line in lines.by_ref() {
+            let start = consumed;
             consumed += line.len() + 1;
             if line == "---" {
                 closed = true;
@@ -221,6 +262,7 @@ impl Note {
                 "evidence",
                 "tags",
                 "promoted",
+                "stamp",
             ]
             .contains(&k)
             {
@@ -228,6 +270,9 @@ impl Note {
             }
             if fields.iter().any(|(fk, _)| fk == k) {
                 return Err(format!("duplicate frontmatter key \"{k}\""));
+            }
+            if k == "stamp" {
+                stamp_line = Some((start, consumed.min(text.len())));
             }
             fields.push((k.to_string(), v.to_string()));
         }
@@ -298,6 +343,15 @@ impl Note {
             Some(v) if v == "true" => true,
             Some(v) => return Err(format!("superseded \"{v}\" is not true")),
         };
+        let (stamp, drifted) = match (get("stamp"), stamp_line) {
+            (Some(v), Some((from, to))) => {
+                let stored = parse_stamp(&v)?;
+                let plain = format!("{}{}", &text[..from], &text[to..]);
+                let drifted = c1_stamp(&plain) != stored;
+                (Some(stored), drifted)
+            }
+            _ => (None, false),
+        };
         let body_start = consumed.min(text.len());
         let body = text[body_start..].trim_matches('\n').to_string();
         Ok(Note {
@@ -313,8 +367,40 @@ impl Note {
             seq,
             superseded,
             body,
+            stamp,
+            drifted,
         })
     }
+}
+
+/// Put `stamp: <stamp>` just before the closing `---` of the frontmatter.
+fn stamp_into(plain: &str, stamp: &str) -> String {
+    // `plain` starts "---\n" and its frontmatter closes at the first "\n---\n".
+    match plain[3..].find("\n---\n") {
+        Some(at) => {
+            let cut = 3 + at + 1;
+            format!("{}stamp: {stamp}\n{}", &plain[..cut], &plain[cut..])
+        }
+        None => unreachable!("render always closes the frontmatter"),
+    }
+}
+
+/// A stored stamp must be a whole `sha256-c1:<64 hex>` Sigillum stamp. An
+/// unknown scheme is an error, never a mismatch. Returned in the canonical
+/// lowercase form.
+fn parse_stamp(v: &str) -> Result<String, String> {
+    use crate::sigillum_core::{Scheme, Stamp};
+    let s = Stamp::parse(v).map_err(|e| {
+        format!(
+            "stamp \"{}\" is not a Sigillum stamp: {}",
+            fsx::clip(v, 80),
+            e.0
+        )
+    })?;
+    if s.scheme != Scheme::C1 {
+        return Err(format!("stamp \"{}\" must be sha256-c1", fsx::clip(v, 80)));
+    }
+    Ok(s.to_string())
 }
 
 /// Oldest first. Notes with `seq` keep the order of that number. Notes
@@ -557,13 +643,58 @@ mod tests {
             seq: None,
             superseded: false,
             body: "Line one.\n\n---\nstill body".into(),
+            stamp: None,
+            drifted: false,
         }
     }
 
     #[test]
     fn round_trip() {
-        let n = sample();
-        assert_eq!(Note::parse("x", &n.render()).unwrap(), n);
+        let mut n = sample();
+        let text = n.seal();
+        assert_eq!(Note::parse("x", &text).unwrap(), n);
+        assert!(n.stamp.as_deref().unwrap().starts_with("sha256-c1:"));
+    }
+
+    #[test]
+    fn stamp_is_the_last_frontmatter_line_and_covers_the_rest() {
+        let mut n = sample();
+        n.promoted = Some("net/x".into());
+        let text = n.render();
+        let fm: Vec<&str> = text.split("\n---\n").next().unwrap().lines().collect();
+        assert!(
+            fm.last().unwrap().starts_with("stamp: sha256-c1:"),
+            "{text}"
+        );
+        let without: String = text
+            .lines()
+            .filter(|l| !l.starts_with("stamp:"))
+            .flat_map(|l| [l, "\n"])
+            .collect();
+        let stamp = fm.last().unwrap().strip_prefix("stamp: ").unwrap();
+        assert_eq!(c1_stamp(&without), stamp);
+        // Moving the stamp line elsewhere in the frontmatter does not drift.
+        let moved = format!("---\nstamp: {stamp}\n{}", &without[4..]);
+        assert!(!Note::parse("x", &moved).unwrap().drifted);
+        // An edit does.
+        let edited = text.replace("Line one.", "Line 1.");
+        let parsed = Note::parse("x", &edited).unwrap();
+        assert!(parsed.drifted);
+        assert_eq!(parsed.stamp.as_deref(), Some(stamp));
+        // CRLF and trailing spaces are what c1 forgives.
+        let crlf = text
+            .replace('\n', "\r\n")
+            .replace("Line one.", "Line one.  ");
+        assert!(!Note::parse("x", &crlf).unwrap().drifted);
+        // A bad or foreign stamp is an error, not a mismatch.
+        let other = text.replace(stamp, "sha256-c2:00");
+        assert!(Note::parse("x", &other).unwrap_err().contains("stamp"));
+        let raw = text.replace("sha256-c1:", "sha256:");
+        assert!(Note::parse("x", &raw).unwrap_err().contains("sha256-c1"));
+        assert!(Note::parse("x", &text.replace(stamp, "")).is_err());
+        // No stamp: read as before.
+        let old = Note::parse("x", &without).unwrap();
+        assert_eq!((old.stamp, old.drifted), (None, false));
     }
 
     #[test]

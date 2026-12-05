@@ -5,7 +5,9 @@ product. The CLI and the MCP server are conveniences over them, and any agent
 that can read and write files can use the store without either. Libellus 1.4.0
 reads notes and ledgers written by 1.0.0 to 1.3.1 (1.3.0 added the board,
 section 5). Notes written since 1.2.0 have `seq`; a 1.1.2 binary rejects that
-key. An older binary ignores `board/` and `board.html`.
+key. An older binary ignores `board/` and `board.html`. Notes written since
+1.6.0 have `stamp`; a 1.5 binary rejects that key. 1.6.0 reads notes without
+it as before.
 
 ## 1. Layout
 
@@ -105,6 +107,7 @@ agent: main
 created: 2026-11-25T02:05:00Z
 evidence: [trammel:plan-3/step-2, chisel:tests/net.rs]
 tags: [net, retry]
+stamp: sha256-c1:<64 hex digits>
 ---
 
 The decision note says GET only, but the client retries every method.
@@ -126,6 +129,12 @@ rewrite the file; the next resolve or promote writes it with LF.
 | `evidence` | no | Pointers, each `tool:reference` (see below) |
 | `tags` | no | Slugs |
 | `promoted` | no | Relatum note id written by `libellus_promote` |
+| `stamp` | no on read, always written | The note's Sigillum stamp (section 2.1) |
+
+Libellus writes the keys in the order of this table: `kind`, `status`,
+`summary`, `agent`, `created`, then `seq`, `superseded`, `evidence`, `tags`
+and `promoted` when set, and `stamp` last, just before the closing `---`.
+Reading accepts any order.
 
 An unknown key, a duplicate key, a bad pointer, a bad tag, a missing field, a
 `created` value that is not `YYYY-MM-DDTHH:MM:SSZ`, or an unclosed frontmatter
@@ -168,6 +177,30 @@ the reference resolves. It is a pointer. `adsertio:<claim-id>` points at a claim
 in Adsertio, which reads the actual evidence.
 
 A note is a fact, not a document: keep the body under about 300 words.
+
+### 2.1 Stamps
+
+`stamp` is the [Sigillum](https://github.com/IronAdamant/Sigillum)
+`sha256-c1` stamp (`sha256-c1:` and 64 lowercase hex digits) of the note
+file's text with the `stamp:` line removed: the whole line, its newline
+included, wherever it sits in the frontmatter. CRLF is read as LF first.
+c1 also ignores line endings, trailing spaces and tabs, trailing blank lines
+and a leading byte order mark, so an editor that only changes those does not
+change the stamp. Every write Libellus makes to a note writes a fresh stamp:
+create, resolve (also with supersede) and the `promoted` update.
+
+On read, a note whose file no longer matches its stamp is `drifted`: it was
+changed outside Libellus. It is still read as written, never refused or
+repaired, and its next write stamps it again. A note with no `stamp`
+(written before 1.6.0) is read as before, with no `drifted`, and gains a
+stamp on its next write. A `stamp` value that is not a Sigillum stamp, or
+one of another scheme (`sha256:` or an unknown one), is an error naming the
+file, like any bad value. Stamps are always stored whole, never as bare hex.
+
+A note's pointer is its `ref`: `libellus:<agent>/<id>`, the pointer syntax
+of evidence. The hashing code is `src/sigillum_core.rs`, a verbatim copy of
+Sigillum's core; `tests/sigillum_copy.rs` checks that its stamp is a
+released one and runs Sigillum's conformance vectors against it.
 
 ## 3. Ledger
 
@@ -273,7 +306,8 @@ The new id is `<scope>/<libellus-id>`. Each segment matches Relatum's rule
 `_?[a-z0-9][a-z0-9-]*`. `..`, an absolute path, a symlink inside the store,
 and a Windows device name as a scope segment are refused.
 The file is markdown with Relatum frontmatter (`kind`, `summary`, `author`,
-`updated` as `YYYY-MM-DD`, `tags`), created with a hard link so an existing
+`updated` as `YYYY-MM-DD`, `tags`, `source`, `source_stamp`, in that order),
+created with a hard link so an existing
 file is never replaced. `author` is the agent name. The body is the Libellus
 body, or the summary when the body is empty. Evidence pointers are appended
 as `Evidence: ...` because Relatum has no evidence field. If that id is taken,
@@ -285,7 +319,16 @@ Promote holds the agent's notes lock (section 1.1), as resolve does, from
 reading the note to rewriting it, so a concurrent resolve or second promote
 is never lost.
 
-Then `promoted` on the Libellus note is set to that Relatum id, atomically.
+`source` is the Libellus note's ref, `libellus:<agent>/<id>`.
+`source_stamp` is the Libellus note's stamp after promotion: the stamp of the
+note with `promoted` set to the Relatum id it actually got (a suffixed id
+included). So the Libellus note keeps exactly that stamp until its next
+change, and a later mismatch means the private note changed after it was
+shared. A drifted or unstamped note is promoted as it now reads, and the
+update stamps it.
+
+Then `promoted` on the Libellus note is set to that Relatum id, and the note
+is stamped again, atomically.
 If the Relatum write succeeded and this update fails, the error names both
 paths. A second promote of a note that already has `promoted` is an error
 naming that id, and it does not write another Relatum file.
@@ -478,7 +521,7 @@ types, missing required arguments and values outside an `enum` are errors with
 `isError: true`.
 
 - `libellus_note` `{agent, kind, summary, body?, id?, status?, evidence?, tags?}`
-  returns `{id, kind, status}`. Without `id`, one is made from the summary.
+  returns `{ref, id, kind, status, stamp}`. Without `id`, one is made from the summary.
   Or `{agent, notes}`: up to 50 notes, each `{kind, summary, body?, id?,
   status?, evidence?, tags?}`, never mixed with the single-note fields. The
   whole batch is checked first (fields, a taken id, an id twice in the
@@ -486,18 +529,22 @@ types, missing required arguments and values outside an `enum` are errors with
   bad item (`notes[2]: ...`). Then the notes are written in order with
   `overwrite = false` and `seq` numbers taken in one locked step. A write
   that fails part way stops the batch and the error names the notes already
-  written. The reply is `{written, ids}`.
-- `libellus_get` `{agent, id}` returns the note, including `body`, `evidence`
-  and `tags`. Missing, corrupt, a symlink, or a mismatched `agent` is an error.
-- `libellus_resolve` `{agent, id, outcome, supersede?}` returns the updated note.
+  written. The reply is `{written, ids, notes: [{id, ref, stamp}]}`.
+- `libellus_get` `{agent, id}` returns the note, including `ref`, `body`,
+  `evidence` and `tags`, and `stamp` when the note has one, with
+  `"drifted": true` when the file no longer matches it (section 2.1).
+  Missing, corrupt, a symlink, or a mismatched `agent` is an error.
+- `libellus_resolve` `{agent, id, outcome, supersede?}` returns the updated
+  note as `get` does, with its new `stamp`.
   Or `{agent, items}`: up to 50 `{id, outcome, supersede?}`, checked whole
   first (a missing note, an already resolved note without supersede, an id
   twice), then resolved in order, each under the agent's notes lock. The reply is
-  `{resolved, notes: [{id, status, superseded?}]}`.
+  `{resolved, notes: [{id, ref, status, stamp, superseded?}]}`.
   `supersede`, or an outcome that starts with `SUPERSEDED:` or `REVERSED:`,
   sets `superseded` and is allowed when the note is already resolved.
 - `libellus_ls` `{agent, kind?, status?, limit?, offset?, before_id?, bodies?}`
   returns `{notes, total, offset, returned, truncated, next_offset, next_before_id}`.
+  Each note has `stamp` and `drifted` as in `get`.
   Notes are oldest first within the page. `limit` (default 50, minimum 1)
   keeps the newest page. `offset` 0 is the 1.0.0 page. `offset` counts back
   from the newest note that matches `kind` and `status`, or from the cursor
@@ -515,7 +562,9 @@ types, missing required arguments and values outside an `enum` are errors with
   count that matches `kind` and `status`.
 - `libellus_brief` `{agent, max_items?}` returns `board` (section 5), `open_questions`,
   `open_questions_total`, `recent_decisions`, `replaced_decisions`,
-  `dead_ends`, `recent_findings`, `context`, `costs`, `truncated` and `text`.
+  `dead_ends`, `recent_findings`, `context`, `costs`, `truncated`, `text` and
+  `drifted` (the ids of drifted notes, only when there are any; the text has
+  one `Drifted:` line naming up to 10 of them).
   `max_items` (default 5, at most 50) caps every section, including open
   questions and task costs. Items are newest first. `text` is at most 8192
   bytes and says when it was cut. `context` is the newest context note, with
@@ -538,21 +587,27 @@ types, missing required arguments and values outside an `enum` are errors with
   first deletes temp files over an hour old and lock files left by 1.3
   (section 1.1); the lock files in `locks/` are never touched. The success
   JSON lists `removed`.
-  `check` also reads the board and its archive (section 5).
+  `check` also reads the board and its archive (section 5). A drifted note
+  (section 2.1) is not a failure: the success JSON lists the refs of drifted
+  notes in `drifted`.
 - `libellus_doctor` `{fix?}` returns `{ok, checks: [{name, ok, detail,
   fix}]}`: `version` (and platform), `agent` (`LIBELLUS_AGENT`), `store`
   (where, and whether `LIBELLUS_DIR` chose it), `writable` (a probe file
   made and removed with `write_atomic`), `stray_files` (temp files over an
   hour old and 1.3 lock files), `file_system` (warns, and passes, when the
   store is on a network file system, section 1.1), `store_files` (the
-  `check` scan, read-only),
+  `check` scan, read-only; drifted notes make it warn, and pass, naming
+  them),
   `tool_groups` (the AGENTS.md line or the environment variables),
   `mcp_binary` (`libellus-mcp` next to the binary), `relatum` (the promote
   store; none found is ok and says so) and, on Windows, `path_length` (the
   store path plus about 100 characters, against the 260 limit). Each
   failing check has a `fix`. `fix: true` removes only those temp files and
   1.3 lock files, as `check` does. The CLI exits 1 when `ok` is false.
-- `libellus_promote` `{agent, id, scope}` returns `{id, promoted, relatum_kind, path}`.
+- `libellus_promote` `{agent, id, scope}` returns `{id, promoted, relatum_kind,
+  path, ref, stamp, source, source_stamp}`: `ref` is `relatum:<new id>`,
+  `stamp` the `sha256-c1` stamp of the whole Relatum file as written, and
+  `source` and `source_stamp` what was written into it (section 4).
 - `libellus_spend` `{agent, task, step?, model?, tokens_in?, tokens_out?,
   cost_micro_usd?, note?}` (at least one number) returns the task and agent
   totals.
@@ -572,7 +627,7 @@ same field means in the single form.
 
 The definitions are kept small because a host sends them to the model on
 every turn. `tests/surface.rs` fails when the compact JSON of the
-`tools/list` array, every group on, passes 8,500 bytes, or the server
+`tools/list` array, every group on, passes 9,300 bytes, or the server
 `instructions` reach 600 bytes. On the CLI it
 is `--notes '<json>'` or `--notes-file PATH` (also `--items-file`,
 `--ops-file` and `--outline-file`); the file is at most 4 MiB.

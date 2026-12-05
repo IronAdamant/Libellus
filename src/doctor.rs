@@ -126,7 +126,18 @@ pub fn run(a: &Args) -> Result<Value, String> {
         checks.push(match crate::check::scan(store) {
             Ok(scan) => {
                 let problems = scan.problems;
-                if problems.is_empty() {
+                if problems.is_empty() && !scan.drifted.is_empty() {
+                    Check {
+                        name: "store_files",
+                        ok: true,
+                        detail: format!(
+                            "read without damage, but {} note(s) changed outside Libellus since their stamp (drifted): {}",
+                            scan.drifted.len(),
+                            clip_list(&scan.drifted)
+                        ),
+                        fix: Some("read each with libellus_get; the next resolve or promote stamps it again".into()),
+                    }
+                } else if problems.is_empty() {
                     pass(
                         "store_files",
                         format!(

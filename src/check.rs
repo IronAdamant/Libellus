@@ -10,6 +10,9 @@ use crate::store::Store;
 pub struct Scan {
     pub agents: Vec<Value>,
     pub problems: Vec<String>,
+    /// Notes changed outside Libellus since their stamp. Still readable, so
+    /// a warning and never a failure.
+    pub drifted: Vec<String>,
     pub strays: Vec<String>,
     pub board_tasks: usize,
     pub archived_projects: usize,
@@ -53,6 +56,10 @@ pub fn run() -> Result<Value, String> {
             ),
         ),
         (
+            "drifted",
+            Value::Array(scan.drifted.iter().map(Value::str).collect()),
+        ),
+        (
             "stray_temp_files",
             Value::Array(
                 scan.strays
@@ -69,6 +76,7 @@ pub fn run() -> Result<Value, String> {
 pub fn scan(store: &Store) -> Result<Scan, String> {
     let mut agents = Vec::new();
     let mut problems = Vec::new();
+    let mut drifted = Vec::new();
     let mut strays = Vec::new();
     for agent in store.agents()? {
         let loaded = match note::load_all(store, &agent) {
@@ -79,6 +87,13 @@ pub fn scan(store: &Store) -> Result<Scan, String> {
             }
         };
         problems.extend(loaded.warnings);
+        drifted.extend(
+            loaded
+                .notes
+                .iter()
+                .filter(|n| n.drifted)
+                .map(|n| crate::note::note_ref(&agent, &n.id)),
+        );
         let ledger_read = match ledger::read(store, &agent) {
             Ok(r) => r,
             Err(e) => {
@@ -110,6 +125,7 @@ pub fn scan(store: &Store) -> Result<Scan, String> {
     Ok(Scan {
         agents,
         problems,
+        drifted,
         strays,
         board_tasks,
         archived_projects,
