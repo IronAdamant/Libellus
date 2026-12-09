@@ -1,5 +1,66 @@
 # Changelog
 
+## Unreleased
+
+From a field report of a live multi-agent project (2026-12-09): stale state
+at the top of every session is worse than none, two open questions were the
+same question, a batch with one over-long summary had to be sent again
+whole, and lines were cut in the middle of a word.
+
+- **Every line of the brief has an age.** Notes end in `(45m)`, `(5h)` or
+  `(3d)` from `created`; board tasks from their last change (`updated`).
+  Tests: `every_line_has_an_age_and_old_state_is_flagged` in `src/brief.rs`,
+  `tests/field_1209.rs`.
+- **Stale state is said, or left out.** A state (`context`) note a day or
+  more older than the newest current decision gets one line saying so, with
+  `libellus_note --kind context`. One older than `LIBELLUS_STATE_DAYS`
+  (default 7) is not shown: one line names it and how to read it, `context`
+  is null and `state_left_out` names it. A `doing` task unchanged for
+  `LIBELLUS_DOING_DAYS` (default 3) ends `(5d, stale)`, with one `Stale:`
+  line; the JSON rows carry `updated` and `stale`. Tests:
+  `old_state_is_left_out_and_newer_decisions_flag_it`,
+  `a_doing_task_unchanged_for_days_is_marked_stale`.
+- **Near-duplicate open questions.** Writing an open question that looks
+  like one already open (or like an earlier one in the same batch) names it
+  in the reply: `similar: ["<new>: similar open question <id>: <summary>"]`
+  and a `next` line. Nothing is merged or dropped. In the brief, alike open
+  questions fold into one line, `[+1 similar: <id>]`. Likeness is std-only
+  word overlap (`src/similar.rs`, SPEC section 7), with tests on pairs that
+  must match and pairs that must not (one word swapped, a different number).
+- **Looks answered.** An open question that a newer current decision looks
+  like it answers, or whose id the decision names, is listed in the brief
+  under `## Looks answered` (at most three lines) with the ready
+  `libellus_resolve` call, and in the reply's `looks_answered`. A
+  suggestion: the brief never resolves. Test:
+  `a_question_a_newer_decision_answers_is_offered_with_the_ready_call`.
+- **A batch with a bad item writes the rest.** `libellus_note` and
+  `libellus_resolve` check each item first; a bad item is refused alone and
+  the good ones are written. The reply then opens with `partial` ("wrote 3
+  of 4 notes; 1 refused and NOT written (see refused). Send only those
+  again, fixed.") and ends with `refused: [{index, start, reason, limit}]`
+  (`id` too for resolve). Shape errors in an item (a wrong type, an unknown
+  key) are refused per item too (the new `Kind::Batch`). Every item bad:
+  nothing written and the call fails, naming each. `libellus_plan` stays
+  all or nothing, because its ops build on each other. Tests:
+  `a_batch_of_notes_writes_the_good_items_and_names_each_refused_one`,
+  `a_batch_of_resolves_closes_the_good_items_and_names_each_refused_one`,
+  `a_partial_batch_over_mcp_is_not_an_error_and_says_so_first`.
+- **No line cut in the middle.** The brief no longer cuts its text at 8 KiB
+  mid-line: it is composed again with fewer items per section and says so.
+  The state note's body is kept as whole lines and sentences up to 500
+  characters, followed by `<n> more characters of this note: libellus_get
+  --id <id>`, instead of a cut ending in `...` and "Body cut at 500
+  characters". `libellus_ls` bodies end at a sentence the same way, with
+  `rest` naming the call. Doctor lists each problem whole. A value echoed in
+  an error is clipped at a word. Tests:
+  `brief_text_stays_inside_its_byte_budget`,
+  `long_bodies_end_at_a_sentence_with_the_call_for_the_rest`, `src/text.rs`.
+- A summary or outcome over 200 characters now says its length:
+  `summary is longer than 200 characters (236)`.
+
+Compatibility: no new frontmatter key is written, so a 1.7 store reads
+unchanged both ways. `tools/list` stays under its 9,300-byte budget.
+
 ## 1.7.0 (2026-12-06)
 
 Forward compatibility, the rule in Sigillum's `docs/WIRING.md` that every

@@ -156,8 +156,11 @@ file. A repeated tag is stored once. A note file over
 1 MiB is an error naming the file. The `body` argument is at most 20000 bytes,
 the same cap as every other string argument. Creating an id that exists fails.
 `libellus_get`
-returns the whole body of a note under that cap. `libellus_ls` cuts a body at
-4000 characters and sets `truncated` on that note. A note whose `agent` field
+returns the whole body of a note under that cap. `libellus_ls` keeps at
+most 4000 characters of a body as whole lines, then whole sentences of the
+next line (a sentence ends at `.`, `!`, `?` or `;` and a space), never part
+of a word, and sets `truncated` and `rest` (`<n> more characters:
+libellus_get --id <id>`) on that note. A note whose `agent` field
 does not match the folder is skipped by `ls` and `brief` with a warning, and
 `check` reports it. `get` still refuses it. A note file whose name is not one
 or two slugs, and anything in the notes folder that is not a regular file
@@ -502,9 +505,14 @@ boundary and says so.
 `## Board` comes after `## Current state`. It lists the caller's open tasks
 that have no open children (a parent with open children closes by itself),
 `doing` first, then `blocked`, then `todo`, each as
-`- [~] project > task > sub: Title`, capped by `max_items`, then one line of
-counts for the whole board and the number of archived projects. The JSON
-has `board` (`tasks`, `open_mine`, `counts`, `archived_projects`). A board
+`- [~] project > task > sub: Title (5d)`, capped by `max_items`; the age is
+the time since the task's `updated`. A `doing` task unchanged for
+`LIBELLUS_DOING_DAYS` (default 3) or more ends `(5d, stale)`, and one
+`Stale: <n> doing task(s) unchanged for <d>d or more` line follows the list.
+Then one line of counts for the whole board and the number of archived
+projects. Blocked tasks owned by others end in their age too. The JSON has
+`board` (`tasks` with `updated` and `stale`, `open_mine`, `stale_mine`,
+`blocked_others`, `counts`, `archived_projects`). A board
 that cannot be read sets `board_error` and keeps the notes. With the `board`
 group off, the section is left out.
 
@@ -539,23 +547,41 @@ types, missing required arguments and values outside an `enum` are errors with
 - `libellus_note` `{agent, kind, summary, body?, id?, status?, evidence?, tags?}`
   returns `{ref, id, kind, status, stamp}`. Without `id`, one is made from the summary.
   Or `{agent, notes}`: up to 50 notes, each `{kind, summary, body?, id?,
-  status?, evidence?, tags?}`, never mixed with the single-note fields. The
-  whole batch is checked first (fields, a taken id, an id twice in the
-  batch); any bad item means nothing is written, and the error names every
-  bad item (`notes[2]: ...`). Then the notes are written in order with
-  `overwrite = false` and `seq` numbers taken in one locked step. A write
-  that fails part way stops the batch and the error names the notes already
-  written. The reply is `{written, ids, notes: [{id, ref, stamp}]}`.
+  status?, evidence?, tags?}`, never mixed with the single-note fields.
+  Every item is checked before anything is written (its fields and types,
+  the summary's limits, a taken id, an id twice in the batch). A bad item
+  is refused alone and the good items are written in order with
+  `overwrite = false` and `seq` numbers taken in one locked step. The reply
+  is `{written, ids, notes: [{id, ref, stamp}]}`; when items were refused it
+  opens with `partial` (`wrote <n> of <m> notes; <k> refused and NOT
+  written (see refused). Send only those again, fixed.`) and ends with
+  `refused: [{index, start, reason, limit?}]`: the item's place in the
+  array, the first 60 characters of its summary (cut at a word, `...`), why,
+  and the limit it broke (200 for a summary, 20000 for a string). When every
+  item is bad nothing is written and the call fails naming each
+  (`notes[2] "<start>": <reason>`). The CLI exits 0 on a partial write. A
+  write that fails part way stops the batch and the error names the notes
+  already written, the items not tried and the items refused.
+  A new open question is compared with the agent's open questions and the
+  questions before it in the batch (section 7); each that looks the same is
+  named in `similar` (`<new id>: similar open question <id>: <summary>`)
+  with a `next` line. Nothing is merged or dropped. When the open questions
+  cannot be read, `warnings` says the check was skipped and the note is
+  still written.
 - `libellus_get` `{agent, id}` returns the note, including `ref`, `body`,
   `evidence` and `tags`, and `stamp` when the note has one, with
   `"drifted": true` when the file no longer matches it (section 2.1).
   Missing, corrupt, a symlink, or a mismatched `agent` is an error.
 - `libellus_resolve` `{agent, id, outcome, supersede?}` returns the updated
   note as `get` does, with its new `stamp`.
-  Or `{agent, items}`: up to 50 `{id, outcome, supersede?}`, checked whole
-  first (a missing note, an already resolved note without supersede, an id
-  twice), then resolved in order, each under the agent's notes lock. The reply is
-  `{resolved, notes: [{id, ref, status, stamp, superseded?}]}`.
+  Or `{agent, items}`: up to 50 `{id, outcome, supersede?}`. Every item is
+  checked first (its fields, the outcome's limits, a missing note, an
+  already resolved note without supersede, an id twice); a bad item is
+  refused alone and the rest are resolved in order, each under the agent's
+  notes lock. The reply is `{resolved, notes: [{id, ref, status, stamp,
+  superseded?}]}`, with `partial` first and `refused: [{index, id, start,
+  reason, limit?}]` last when items were refused, as for notes. Every item
+  bad: nothing is written and the call fails.
   `supersede`, or an outcome that starts with `SUPERSEDED:` or `REVERSED:`,
   sets `superseded` and is allowed when the note is already resolved.
 - `libellus_ls` `{agent, kind?, status?, limit?, offset?, before_id?, bodies?}`
@@ -582,10 +608,35 @@ types, missing required arguments and values outside an `enum` are errors with
   `drifted` (the ids of drifted notes, only when there are any; the text has
   one `Drifted:` line naming up to 10 of them).
   `max_items` (default 5, at most 50) caps every section, including open
-  questions and task costs. Items are newest first. `text` is at most 8192
-  bytes and says when it was cut. `context` is the newest context note, with
-  the body cut at 500 characters. Replaced decisions are listed apart from
-  current ones, with `(replaced)` in the text. Task costs are the newest
+  questions and task costs. Items are newest first. Every note line ends in
+  the note's age (`(45m)`, `(5h)`, `(3d)`, from `created`). `text` is at most
+  8192 bytes and no line in it is ever cut: when it would not fit, it is
+  composed again with fewer items per section and says `Brief shortened to
+  <n> items per section`; only if one item per section still does not fit
+  is it cut after a whole line, and it says so. `context` is the newest
+  context note, with its body as whole lines and sentences up to 500
+  characters (`truncated` when more is left); the text then has one line
+  `<n> more characters of this note: libellus_get --id <id>`. A context note
+  older than the newest current decision by a day or more gets the line
+  `This state is older than the newest decision (<id>, <age>). Write a fresh
+  one: libellus_note --kind context.` and `older_than_decision` in
+  `context`. A context note older than `LIBELLUS_STATE_DAYS` (default 7) is
+  not shown: `context` is null, `state_left_out` is `{id, created}` and the
+  text says `- none shown: the newest state note, <id>, is <age> old, over
+  <d>d (LIBELLUS_STATE_DAYS)` with the calls to read it and to write a fresh
+  one. Open questions that look alike (section 7) fold into one line, the
+  newest first, ending `[+<n> similar: <ids>]`; `open_questions` lists the
+  newest of each group with the others under `similar`, and the header's
+  `showing` counts every question on a shown line. `## Looks answered (<n>)`
+  follows the open questions when an open question has a newer current
+  decision that looks like its answer (section 7) or that names its id or
+  `libellus:` ref in its body or evidence: at most three lines
+  `- <question> (<age>): decision <id> (<age>) <summary>` and one line with
+  the ready call, `If right, resolve: libellus_resolve items=[{"id":...,
+  "outcome":"Answered by decision <id>"}]`. The reply's `looks_answered`
+  lists up to `max_items` `{question, decision, outcome}`. Nothing is
+  resolved by the brief. Replaced decisions are listed apart from current
+  ones, with `(replaced, <age>)` in the text. Task costs are the newest
   spends, not the alphabetical prefix. A ledger read error sets `ledger_error`
   and does not drop the notes. Callers from 1.0.0 still find the old fields.
   The CLI prints `text`.
@@ -639,7 +690,11 @@ types, missing required arguments and values outside an `enum` are errors with
 A batch argument (`notes`, `items`, `ops`) is a JSON array of objects whose
 keys are checked like top-level arguments: an unknown key, a wrong type, a
 missing required key or a value outside an `enum` is an error naming the
-item. The schema gives each item's properties (types, enums, required keys)
+item. For `notes` and `items` that error refuses the item alone (see
+above); for `ops` it refuses the call, because a plan's ops build on each
+other (an add under a parent added earlier in the same call, a parent
+closed by the children set before it) and half a plan is a wrong board. An
+array over its `maxItems` refuses the call. The schema gives each item's properties (types, enums, required keys)
 and `maxItems`, but not a description per field: a field means what the
 same field means in the single form.
 
@@ -714,7 +769,38 @@ other flag.
 `init`, `check`, `mcp`, `serve-mcp`, `help` and `--version` take no arguments.
 An extra argument is a usage error (exit 2).
 
-## 7. Protocol behaviour
+## 7. Likeness
+
+Two lines are compared as sets of content words: lowercase letters and
+digits split on everything else, words of one letter and about a hundred
+common English words (`the`, `should`, `does`, `which` and so on) dropped,
+and a crude stem (`entries` to `entry`, `batches` to `batch`, `needed` and
+`needs` to `need`). No model and no index: `src/similar.rs`, std only.
+
+Two open questions look the same when they share at least three words, the
+shared words are at least 70% of the shorter line and at least half of both
+lines together, each side has no number the other lacks (`step 3` is not
+`step 4`), and they are not the same words with one or two swapped on each
+side (`show dropped tasks` is not `show done tasks`). A decision looks like
+the answer to an open question when it is newer, shares at least three of
+the question's words and at least two thirds of them, and names no number
+the question does not.
+
+The brief folds at most the newest 1000 open questions and checks them
+against the newest 200 current decisions; older ones are listed as they
+are. Every match is a suggestion: nothing is merged, dropped or resolved
+because of one. `tests/field_1209.rs` and the tests in `src/similar.rs` hold
+pairs that must match and pairs that must not.
+
+Settings, read from the environment by the brief (whole days above 0; any
+other value means the default):
+
+| Variable | Default | Effect |
+|---|---|---|
+| `LIBELLUS_STATE_DAYS` | 7 | A newest context note older than this is left out of the brief, with one line naming it |
+| `LIBELLUS_DOING_DAYS` | 3 | A `doing` task unchanged for this long is marked `stale` |
+
+## 8. Protocol behaviour
 
 Newline-delimited JSON-RPC 2.0 on stdio.
 
@@ -732,7 +818,7 @@ Newline-delimited JSON-RPC 2.0 on stdio.
 | A tool failure | a result with `isError: true` |
 | A tool that panics | a result with `isError: true`; the server continues |
 
-## 8. Not in this tree
+## 9. Not in this tree
 
 A `v*` tag runs `.github/workflows/release.yml`, which publishes GitHub
 release archives and SHA256SUMS. npm packages and an MCP Registry entry are
