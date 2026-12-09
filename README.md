@@ -497,7 +497,7 @@ there is something to say. Settings: `LIBELLUS_CONTEXT_WARN` (350000) and
 
 ## Upgrading
 
-The next release reads a 1.7 store unchanged and writes no new frontmatter
+1.8.0 reads a 1.7 store unchanged and writes no new frontmatter
 key, so 1.7 keeps reading what it writes. Two replies change: a note or
 resolve batch with a bad item now writes the good items (the reply opens
 with `partial` and lists `refused`; the CLI exits 0), where 1.7 wrote

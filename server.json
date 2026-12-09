@@ -3,7 +3,7 @@
   "name": "io.github.IronAdamant/libellus",
   "title": "Libellus",
   "description": "A private notepad and token ledger per AI agent, plus a shared task board. Survives compaction.",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "repository": {
     "url": "https://github.com/IronAdamant/Libellus",
     "source": "github"
@@ -13,7 +13,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@iron_adamant/libellus",
-      "version": "1.7.0",
+      "version": "1.8.0",
       "runtimeHint": "npx",
       "packageArguments": [
         {
