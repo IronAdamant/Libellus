@@ -386,10 +386,7 @@ fn fold(open: Vec<&Note>) -> Vec<Vec<&Note>> {
             continue;
         }
         let words = similar::words(&n.summary);
-        match heads
-            .iter()
-            .position(|h| similar::same_question(h, &words))
-        {
+        match heads.iter().position(|h| similar::same_question(h, &words)) {
             Some(g) => groups[g].push(n),
             None => {
                 groups.push(vec![n]);
@@ -409,8 +406,12 @@ fn looks_answered<'a>(
     open: &[&'a Note],
     decisions: &[&'a Note],
 ) -> Vec<(&'a Note, &'a Note)> {
-    let place = |n: &Note| notes.iter().position(|m| std::ptr::eq(m, n));
-    let decisions: Vec<(&Note, Vec<String>, Option<usize>)> = decisions
+    // Every note here is an element of `notes` (oldest first), so its place
+    // is its offset in the slice: newer is larger.
+    let base = notes.as_ptr() as usize;
+    let size = std::mem::size_of::<Note>().max(1);
+    let place = |n: &Note| (n as *const Note as usize - base) / size;
+    let decisions: Vec<(&Note, Vec<String>, usize)> = decisions
         .iter()
         .take(MAX_ANSWERS)
         .map(|d| (*d, similar::words(&d.summary), place(d)))
@@ -421,7 +422,7 @@ fn looks_answered<'a>(
         let at = place(q);
         let reference = note::note_ref(&q.agent, &q.id);
         let hit = decisions.iter().find(|(d, dw, dat)| {
-            dat > &at
+            *dat > at
                 && (similar::answers(&words, dw)
                     || similar::names_id(&d.body, &q.id)
                     || d.body.contains(&reference)
@@ -607,7 +608,12 @@ fn compose(p: &Parts, max: usize, shrunk: bool) -> Composed {
     let decisions = newest(&v.decisions, max);
     text.push_str("\n## Recent decisions\n");
     for note in &decisions {
-        text.push_str(&format!("- {}: {} ({})\n", note.id, note.summary, v.age(note)));
+        text.push_str(&format!(
+            "- {}: {} ({})\n",
+            note.id,
+            note.summary,
+            v.age(note)
+        ));
     }
     if v.decisions.len() > decisions.len() {
         truncated = true;
@@ -640,7 +646,12 @@ fn compose(p: &Parts, max: usize, shrunk: bool) -> Composed {
     let dead_ends = newest(&v.dead_ends, max);
     text.push_str("\n## Dead ends\n");
     for note in &dead_ends {
-        text.push_str(&format!("- {}: {} ({})\n", note.id, note.summary, v.age(note)));
+        text.push_str(&format!(
+            "- {}: {} ({})\n",
+            note.id,
+            note.summary,
+            v.age(note)
+        ));
     }
     if v.dead_ends.len() > dead_ends.len() {
         truncated = true;
@@ -649,7 +660,12 @@ fn compose(p: &Parts, max: usize, shrunk: bool) -> Composed {
     if !findings.is_empty() {
         text.push_str("\n## Recent findings\n");
         for note in &findings {
-            text.push_str(&format!("- {}: {} ({})\n", note.id, note.summary, v.age(note)));
+            text.push_str(&format!(
+                "- {}: {} ({})\n",
+                note.id,
+                note.summary,
+                v.age(note)
+            ));
         }
         if v.findings.len() > findings.len() {
             truncated = true;
@@ -660,7 +676,11 @@ fn compose(p: &Parts, max: usize, shrunk: bool) -> Composed {
             ));
         }
     }
-    let entries = if p.entry_count == 1 { "entry" } else { "entries" };
+    let entries = if p.entry_count == 1 {
+        "entry"
+    } else {
+        "entries"
+    };
     text.push_str(&format!(
         "\n## Costs\n- total: {} in, {} out tokens, {} micro-USD ({} ledger {entries})\n",
         p.totals.tokens_in, p.totals.tokens_out, p.totals.cost_micro_usd, p.entry_count
@@ -841,7 +861,12 @@ mod tests {
         Note {
             id: id.into(),
             kind: kind.into(),
-            status: if kind == "question" { "open" } else { "resolved" }.into(),
+            status: if kind == "question" {
+                "open"
+            } else {
+                "resolved"
+            }
+            .into(),
             summary: summary.into(),
             agent: "main".into(),
             created: created.into(),
@@ -881,11 +906,41 @@ mod tests {
     #[test]
     fn every_line_has_an_age_and_old_state_is_flagged() {
         let notes = vec![
-            n(1, "where", "context", "On the retry branch", "2026-12-05T12:00:00Z"),
-            n(2, "q1", "question", "Does PUT retry?", "2026-12-06T12:00:00Z"),
-            n(3, "dead", "dead-end", "Global middleware", "2026-12-07T12:00:00Z"),
-            n(4, "f1", "finding", "POST is retried", "2026-12-09T09:00:00Z"),
-            n(5, "use-queue", "decision", "Use a queue", "2026-12-09T11:30:00Z"),
+            n(
+                1,
+                "where",
+                "context",
+                "On the retry branch",
+                "2026-12-05T12:00:00Z",
+            ),
+            n(
+                2,
+                "q1",
+                "question",
+                "Does PUT retry?",
+                "2026-12-06T12:00:00Z",
+            ),
+            n(
+                3,
+                "dead",
+                "dead-end",
+                "Global middleware",
+                "2026-12-07T12:00:00Z",
+            ),
+            n(
+                4,
+                "f1",
+                "finding",
+                "POST is retried",
+                "2026-12-09T09:00:00Z",
+            ),
+            n(
+                5,
+                "use-queue",
+                "decision",
+                "Use a queue",
+                "2026-12-09T11:30:00Z",
+            ),
         ];
         let t = text_of(&notes, Settings::default(), 5);
         assert!(t.contains("- where: On the retry branch (4d)\n"), "{t}");
@@ -899,8 +954,20 @@ mod tests {
         assert!(t.contains("- use-queue: Use a queue (30m)\n"), "{t}");
         // A state as new as the newest decision says nothing more.
         let fresh = vec![
-            n(1, "use-queue", "decision", "Use a queue", "2026-12-09T09:00:00Z"),
-            n(2, "where", "context", "On the retry branch", "2026-12-09T08:00:00Z"),
+            n(
+                1,
+                "use-queue",
+                "decision",
+                "Use a queue",
+                "2026-12-09T09:00:00Z",
+            ),
+            n(
+                2,
+                "where",
+                "context",
+                "On the retry branch",
+                "2026-12-09T08:00:00Z",
+            ),
         ];
         let t = text_of(&fresh, Settings::default(), 5);
         assert!(!t.contains("older than the newest decision"), "{t}");
@@ -908,7 +975,13 @@ mod tests {
 
     #[test]
     fn state_past_the_limit_is_left_out_with_one_line() {
-        let notes = vec![n(1, "where", "context", "On the retry branch", "2026-11-29T12:00:00Z")];
+        let notes = vec![n(
+            1,
+            "where",
+            "context",
+            "On the retry branch",
+            "2026-11-29T12:00:00Z",
+        )];
         let t = text_of(&notes, Settings::default(), 5);
         assert!(!t.contains("On the retry branch"), "{t}");
         assert!(
@@ -943,9 +1016,27 @@ mod tests {
     #[test]
     fn near_duplicate_questions_fold_into_one_line() {
         let notes = vec![
-            n(1, "vigil-a", "question", "Does Vigil need a review before the next release?", "2026-12-05T12:00:00Z"),
-            n(2, "other", "question", "Should Probatio run on the engine crate?", "2026-12-06T12:00:00Z"),
-            n(3, "vigil-b", "question", "The owner noted Vigil needs review; should it be done before release?", "2026-12-08T12:00:00Z"),
+            n(
+                1,
+                "vigil-a",
+                "question",
+                "Does Vigil need a review before the next release?",
+                "2026-12-05T12:00:00Z",
+            ),
+            n(
+                2,
+                "other",
+                "question",
+                "Should Probatio run on the engine crate?",
+                "2026-12-06T12:00:00Z",
+            ),
+            n(
+                3,
+                "vigil-b",
+                "question",
+                "The owner noted Vigil needs review; should it be done before release?",
+                "2026-12-08T12:00:00Z",
+            ),
         ];
         let t = text_of(&notes, Settings::default(), 5);
         assert!(t.contains("## Open questions (3)\n"), "{t}");
@@ -954,21 +1045,60 @@ mod tests {
             "{t}"
         );
         assert!(!t.contains("- vigil-a:"), "{t}");
-        assert!(t.contains("- other: Should Probatio run on the engine crate? (3d)\n"), "{t}");
+        assert!(
+            t.contains("- other: Should Probatio run on the engine crate? (3d)\n"),
+            "{t}"
+        );
     }
 
     #[test]
     fn a_question_a_newer_decision_answers_is_offered_not_resolved() {
-        let mut by_id = n(4, "rename", "decision", "Keep the 1.4.1 retry", "2026-12-08T12:00:00Z");
+        let mut by_id = n(
+            4,
+            "rename",
+            "decision",
+            "Keep the 1.4.1 retry",
+            "2026-12-08T12:00:00Z",
+        );
         by_id.body = "Settles q-retry: the retry stays.".into();
         let notes = vec![
-            n(1, "q-vigil", "question", "Does Vigil need a review before the release?", "2026-12-04T12:00:00Z"),
-            n(2, "q-retry", "question", "Is the rename loop worth keeping?", "2026-12-04T12:00:00Z"),
-            n(3, "d-vigil", "decision", "Vigil gets a review before the 1.2 release", "2026-12-08T12:00:00Z"),
+            n(
+                1,
+                "q-vigil",
+                "question",
+                "Does Vigil need a review before the release?",
+                "2026-12-04T12:00:00Z",
+            ),
+            n(
+                2,
+                "q-retry",
+                "question",
+                "Is the rename loop worth keeping?",
+                "2026-12-04T12:00:00Z",
+            ),
+            n(
+                3,
+                "d-vigil",
+                "decision",
+                "Vigil gets a review before the 1.2 release",
+                "2026-12-08T12:00:00Z",
+            ),
             by_id,
             // A decision older than the question answers nothing.
-            n(5, "q-old", "question", "Use a durable queue for retries?", "2026-12-08T13:00:00Z"),
-            n(0, "d-old", "decision", "Use a durable queue for retries", "2026-12-01T12:00:00Z"),
+            n(
+                5,
+                "q-old",
+                "question",
+                "Use a durable queue for retries?",
+                "2026-12-08T13:00:00Z",
+            ),
+            n(
+                0,
+                "d-old",
+                "decision",
+                "Use a durable queue for retries",
+                "2026-12-01T12:00:00Z",
+            ),
         ];
         let mut sorted = notes.clone();
         sorted.sort_by_key(|n| n.seq);

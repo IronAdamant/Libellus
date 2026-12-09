@@ -63,7 +63,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "libellus_note",
         group: "core",
-        description: "Write private notes as you work: decisions, dead ends, findings, open questions. Pass notes to write several in one call; a bad note is refused alone (see partial, refused). A taken id fails. Replies carry ref, stamp and similar open questions.",
+        description: "Write private notes as you work: decisions, dead ends, findings, open questions. Pass notes to write several in one call; a bad note is refused alone (refused). Taken ids fail. Replies carry ref, stamp, similar.",
         params: &[
             AGENT,
             opt(
@@ -104,7 +104,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "libellus_resolve",
         group: "core",
-        description: "Close notes: mark resolved, append a one-line outcome. Pass items to close several in one call; a bad item is refused alone (see partial, refused). A resolved note changes only with supersede or an outcome starting SUPERSEDED: or REVERSED:.",
+        description: "Close notes: mark resolved, append a one-line outcome. Pass items to close several in one call; a bad item is refused alone (refused). A resolved note changes only with supersede or an outcome starting SUPERSEDED: or REVERSED:.",
         params: &[
             AGENT,
             opt(
@@ -133,7 +133,7 @@ pub static TOOLS: &[Tool] = &[
             opt("limit", Kind::UInt, "Default 50."),
             opt("offset", Kind::UInt, "Skip this many newest. Prefer before_id."),
             opt("before_id", Kind::Str, "Next page: next_before_id from the last one."),
-            opt("bodies", Kind::Bool, "Include bodies, up to 4000 characters of whole sentences."),
+            opt("bodies", Kind::Bool, "Bodies too, up to 4000 characters."),
         ],
         run: note_ls,
     },

@@ -113,7 +113,7 @@ fn note_ids(dir: &Path) -> Vec<String> {
 }
 
 #[test]
-fn a_batch_of_notes_is_all_or_nothing() {
+fn a_batch_of_notes_writes_the_good_items_and_names_each_refused_one() {
     let dir = project("v130-notes");
     init(&dir);
     let out = parsed(&ok(&cli(
@@ -125,6 +125,7 @@ fn a_batch_of_notes_is_all_or_nothing() {
         ],
     )));
     assert_eq!(out.get("written").and_then(Value::as_u64), Some(3));
+    assert!(out.get("partial").is_none() && out.get("refused").is_none());
     assert_eq!(
         strs(out.get("ids")),
         vec!["use-a-queue", "put", "use-a-queue-2"]
@@ -132,38 +133,87 @@ fn a_batch_of_notes_is_all_or_nothing() {
     let got = parsed(&ok(&cli(&dir, &["get", "--id", "put"])));
     assert_eq!(got.get("status").and_then(Value::as_str), Some("open"));
 
-    // One bad item (and a taken id): nothing is written, and each is named.
+    // Bad items are refused alone; the good ones land. The reply opens with
+    // partial and names each refused item: index, start, reason, limit.
+    let long = format!("The owner noted Vigil needs review {}", "x".repeat(200));
+    let batch = format!(
+        r#"[{{"kind":"finding","summary":"fine"}},{{"kind":"rumour","summary":"x"}},{{"kind":"finding","summary":7}},{{"kind":"finding","summary":"{long}"}},{{"kind":"finding","summary":"y","id":"put"}},{{"kind":"finding","summary":"z","evidence":["no pointer"]}},{{"kind":"finding","summary":"dup","id":"same"}},{{"kind":"finding","summary":"dup","id":"same"}},{{"kind":"finding","summary":"a","colour":"red"}}]"#
+    );
+    let raw = ok(&cli(&dir, &["note", "--notes", &batch]));
+    assert!(
+        raw.starts_with(r#"{"partial":"wrote 2 of 9 notes; 7 refused and NOT written"#),
+        "{raw}"
+    );
+    let out = parsed(&raw);
+    assert_eq!(out.get("written").and_then(Value::as_u64), Some(2));
+    assert_eq!(strs(out.get("ids")), vec!["fine", "same"]);
+    let refused = out.get("refused").and_then(Value::as_array).unwrap();
+    let field = |i: usize, k: &str| {
+        refused[i]
+            .get(k)
+            .map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_json()))
+            .unwrap_or_default()
+    };
+    let indexes: Vec<String> = (0..refused.len()).map(|i| field(i, "index")).collect();
+    assert_eq!(indexes, ["1", "2", "3", "4", "5", "7", "8"]);
+    assert!(
+        field(0, "reason").starts_with("kind must be one of"),
+        "{raw}"
+    );
+    assert!(
+        field(1, "reason").contains("summary must be a string"),
+        "{raw}"
+    );
+    assert_eq!(field(2, "start"), "The owner noted Vigil needs review...");
+    assert_eq!(
+        field(2, "reason"),
+        "summary is longer than 200 characters (235); put the detail in the body"
+    );
+    assert_eq!(field(2, "limit"), "200");
+    assert!(
+        field(3, "reason").contains("note \"put\" already exists"),
+        "{raw}"
+    );
+    assert!(field(4, "reason").contains("bad evidence pointer"), "{raw}");
+    assert!(
+        field(5, "reason").contains("id \"same\" appears twice"),
+        "{raw}"
+    );
+    assert!(
+        field(6, "reason").contains("unknown key(s) colour"),
+        "{raw}"
+    );
+    assert!(refused[0].get("limit").is_none(), "{raw}");
+    // Only the refused items are sent again.
+    let again = r#"[{"kind":"finding","summary":"The owner noted Vigil needs review","body":"The rest of the long line."}]"#;
+    let out = parsed(&ok(&cli(&dir, &["note", "--notes", again])));
+    assert!(out.get("partial").is_none());
+
+    // Every item bad: nothing is written and the call fails naming each.
     let before = note_ids(&dir);
     let err = fails(&cli(
         &dir,
         &[
             "note",
             "--notes",
-            r#"[{"kind":"finding","summary":"fine"},{"kind":"rumour","summary":"x"},{"kind":"finding","summary":7}]"#,
+            r#"[{"kind":"rumour","summary":"x"},{"kind":"finding","summary":7}]"#,
         ],
     ));
-    assert!(err.contains("nothing written: 2 of 3 notes"), "{err}");
-    assert!(err.contains("notes[1].kind must be one of"), "{err}");
-    assert!(err.contains("notes[2].summary must be a string"), "{err}");
-    assert_eq!(note_ids(&dir), before);
-    let err = fails(&cli(
-        &dir,
-        &[
-            "note",
-            "--notes",
-            r#"[{"kind":"finding","summary":"fine"},{"kind":"finding","summary":"y","id":"put"},{"kind":"finding","summary":"z","evidence":["no pointer"]},{"kind":"finding","summary":"dup","id":"same"},{"kind":"finding","summary":"dup","id":"same"}]"#,
-        ],
-    ));
-    assert!(err.contains("nothing written: 3 of 5 notes"), "{err}");
     assert!(
-        err.contains("notes[1]: note \"put\" already exists"),
+        err.contains("nothing written: 2 of 2 notes are invalid"),
         "{err}"
     );
-    assert!(err.contains("notes[2]: bad evidence pointer"), "{err}");
-    assert!(err.contains("notes[4]: id \"same\" appears twice"), "{err}");
+    assert!(
+        err.contains(r#"notes[0] "x": kind must be one of"#),
+        "{err}"
+    );
+    assert!(
+        err.contains(r#"notes[1] "": summary must be a string"#),
+        "{err}"
+    );
     assert_eq!(note_ids(&dir), before);
 
-    // Unknown keys inside an item are errors too.
+    // Unknown keys inside an item refuse that item.
     let err = fails(&cli(
         &dir,
         &[
@@ -172,7 +222,10 @@ fn a_batch_of_notes_is_all_or_nothing() {
             r#"[{"kind":"finding","summary":"a","colour":"red"}]"#,
         ],
     ));
-    assert!(err.contains("notes[0]: unknown key(s) colour"), "{err}");
+    assert!(
+        err.contains(r#"notes[0] "a": unknown key(s) colour"#),
+        "{err}"
+    );
     // Not both forms at once.
     let err = fails(&cli(
         &dir,
@@ -230,7 +283,7 @@ fn a_batch_of_notes_is_all_or_nothing() {
 }
 
 #[test]
-fn a_batch_of_resolves_is_all_or_nothing() {
+fn a_batch_of_resolves_closes_the_good_items_and_names_each_refused_one() {
     let dir = project("v130-resolve");
     init(&dir);
     ok(&cli(
@@ -238,25 +291,48 @@ fn a_batch_of_resolves_is_all_or_nothing() {
         &[
             "note",
             "--notes",
-            r#"[{"kind":"question","summary":"q1","id":"q1"},{"kind":"question","summary":"q2","id":"q2"},{"kind":"decision","summary":"d1","id":"d1"}]"#,
+            r#"[{"kind":"question","summary":"q1","id":"q1"},{"kind":"question","summary":"q2","id":"q2"},{"kind":"decision","summary":"d1","id":"d1"},{"kind":"question","summary":"q0","id":"q0"}]"#,
         ],
     ));
-    let err = fails(&cli(
+    let raw = ok(&cli(
         &dir,
         &[
             "resolve",
             "--items",
-            r#"[{"id":"q1","outcome":"Yes."},{"id":"nope","outcome":"x"},{"id":"d1","outcome":"again"}]"#,
+            r#"[{"id":"q0","outcome":"Yes."},{"id":"nope","outcome":"x"},{"id":"d1","outcome":"again"},{"id":"q1","outcome":"Line one\nline two"}]"#,
         ],
     ));
-    assert!(err.contains("nothing written"), "{err}");
-    assert!(err.contains("items[1]") && err.contains("no note"), "{err}");
     assert!(
-        err.contains("items[2]") && err.contains("already resolved"),
-        "{err}"
+        raw.starts_with(r#"{"partial":"resolved 1 of 4 items; 3 refused and NOT written"#),
+        "{raw}"
     );
+    let out = parsed(&raw);
+    assert_eq!(out.get("resolved").and_then(Value::as_u64), Some(1));
+    let refused = out.get("refused").and_then(Value::as_array).unwrap();
+    let ids: Vec<&str> = refused
+        .iter()
+        .map(|r| r.get("id").and_then(Value::as_str).unwrap())
+        .collect();
+    assert_eq!(ids, ["nope", "d1", "q1"]);
+    assert!(
+        raw.contains("no note") && raw.contains("already resolved"),
+        "{raw}"
+    );
+    assert!(raw.contains("outcome must be one line"), "{raw}");
     let q1 = parsed(&ok(&cli(&dir, &["get", "--id", "q1"])));
     assert_eq!(q1.get("status").and_then(Value::as_str), Some("open"));
+    let q0 = parsed(&ok(&cli(&dir, &["get", "--id", "q0"])));
+    assert_eq!(q0.get("status").and_then(Value::as_str), Some("resolved"));
+    // All bad: nothing written, the call fails.
+    let err = fails(&cli(
+        &dir,
+        &["resolve", "--items", r#"[{"id":"nope","outcome":"x"}]"#],
+    ));
+    assert!(
+        err.contains("nothing written: 1 of 1 items are invalid"),
+        "{err}"
+    );
+    assert!(err.contains(r#"items[0] (id nope) "x": no note"#), "{err}");
 
     let out = parsed(&ok(&cli(
         &dir,
@@ -640,7 +716,15 @@ fn the_brief_lists_my_open_tasks_with_paths() {
     );
     let brief = ok(&cli(&dir, &["brief"]));
     let board = brief.split("## Board\n").nth(1).unwrap();
-    let board: Vec<&str> = board.lines().take_while(|l| !l.is_empty()).collect();
+    // Each task line ends in the age of its last change, minutes here.
+    let board: Vec<&str> = board
+        .lines()
+        .take_while(|l| !l.is_empty())
+        .map(|l| match l.rsplit_once(" (") {
+            Some((line, age)) if age.ends_with("m)") => line,
+            _ => l,
+        })
+        .collect();
     assert_eq!(
         board,
         vec![
@@ -656,7 +740,7 @@ fn the_brief_lists_my_open_tasks_with_paths() {
     // A sub-agent sees its own tasks and the parents they belong to.
     let sub = ok(&cli(&dir, &["brief", "--agent", "sub-2"]));
     assert!(
-        sub.contains("- [~] proj > docs > docs-index: Docs index"),
+        sub.contains("- [~] proj > docs > docs-index: Docs index ("),
         "{sub}"
     );
     assert!(!sub.contains("add-route"), "{sub}");

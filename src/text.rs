@@ -115,7 +115,10 @@ mod tests {
     #[test]
     fn clip_stops_at_a_word() {
         assert_eq!(clip("short", 10), "short");
-        assert_eq!(clip("the owner noted Vigil needs review", 20), "the owner noted...");
+        assert_eq!(
+            clip("the owner noted Vigil needs review", 20),
+            "the owner noted..."
+        );
         assert_eq!(clip("abcdefghijklmnop", 5), "abcde...");
         assert_eq!(clip("ab cdefghijklmnop", 10), "ab cdefghi...");
         assert_eq!(clip("one two three", 7), "one two...");

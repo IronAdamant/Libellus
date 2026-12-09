@@ -19,9 +19,9 @@ const STOP: &[&str] = &[
     "how", "i", "if", "in", "into", "is", "it", "its", "just", "may", "me", "might", "more",
     "most", "must", "my", "no", "not", "now", "of", "on", "once", "only", "onto", "or", "other",
     "our", "out", "own", "same", "shall", "she", "should", "so", "some", "still", "such", "than",
-    "that", "the", "their", "them", "then", "there", "these", "they", "this", "those", "to",
-    "too", "us", "very", "was", "we", "were", "what", "when", "where", "which", "who", "whom",
-    "whose", "why", "will", "with", "would", "yes", "yet", "you", "your",
+    "that", "the", "their", "them", "then", "there", "these", "they", "this", "those", "to", "too",
+    "us", "very", "was", "we", "were", "what", "when", "where", "which", "who", "whom", "whose",
+    "why", "will", "with", "would", "yes", "yet", "you", "your",
 ];
 
 /// The content words of a line, sorted and without repeats.
@@ -158,7 +158,12 @@ mod tests {
             ),
         ];
         for (a, b) in pairs {
-            assert!(same(a, b), "should match:\n  {a}\n  {b}\n  {:?}\n  {:?}", words(a), words(b));
+            assert!(
+                same(a, b),
+                "should match:\n  {a}\n  {b}\n  {:?}\n  {:?}",
+                words(a),
+                words(b)
+            );
             assert!(same(b, a), "symmetric: {a} / {b}");
         }
     }
@@ -194,7 +199,12 @@ mod tests {
             ("Ship it?", "Ship it now?"),
         ];
         for (a, b) in pairs {
-            assert!(!same(a, b), "should not match:\n  {a}\n  {b}\n  {:?}\n  {:?}", words(a), words(b));
+            assert!(
+                !same(a, b),
+                "should not match:\n  {a}\n  {b}\n  {:?}\n  {:?}",
+                words(a),
+                words(b)
+            );
         }
     }
 
@@ -221,9 +231,10 @@ mod tests {
 
     #[test]
     fn stems_and_stop_words() {
-        assert_eq!(words("The tasks, the TASK; batches and entries"), [
-            "batch", "entry", "task"
-        ]);
+        assert_eq!(
+            words("The tasks, the TASK; batches and entries"),
+            ["batch", "entry", "task"]
+        );
         assert_eq!(words("needs needed needing"), ["need"]);
         assert_eq!(words("step 3"), ["3", "step"]);
         assert!(words("is it?").is_empty());

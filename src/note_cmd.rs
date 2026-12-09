@@ -316,9 +316,8 @@ impl Likeness {
         let words = crate::similar::words(&new.summary);
         for (other, summary, w) in &self.open {
             if crate::similar::same_question(w, &words) {
-                self.hints.push(format!(
-                    "{id}: similar open question {other}: {summary}"
-                ));
+                self.hints
+                    .push(format!("{id}: similar open question {other}: {summary}"));
             }
         }
         self.open
@@ -383,7 +382,10 @@ impl Stop<'_> {
             msg.push_str(&format!(" Not tried: {}.", rest.join(", ")));
         }
         if !refused.is_empty() {
-            msg.push_str(&format!(" Refused before writing: {}", lines(what, refused)));
+            msg.push_str(&format!(
+                " Refused before writing: {}",
+                lines(what, refused)
+            ));
         }
         msg
     }
@@ -539,8 +541,7 @@ pub fn resolve(a: &Args) -> Result<Value, String> {
             note::validate_outcome(outcome.unwrap_or_default())?;
             let n = note::load_one(&store, agent, id)?;
             let supersede = field(item, "supersede").and_then(Value::as_bool);
-            if n.status == "resolved" && !wants_supersede(outcome.unwrap_or_default(), supersede)
-            {
+            if n.status == "resolved" && !wants_supersede(outcome.unwrap_or_default(), supersede) {
                 return Err(already_resolved(id));
             }
             Ok(())

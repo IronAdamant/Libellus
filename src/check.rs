@@ -1,5 +1,6 @@
 //! `libellus check`: read every note and ledger and report damage.
 
+use crate::fsx;
 use crate::json::Value;
 use crate::ledger;
 use crate::note;
@@ -53,7 +54,7 @@ pub fn run() -> Result<Value, String> {
             Value::Array(
                 removed
                     .iter()
-                    .map(Value::str)
+                    .map(|s| Value::str(fsx::clip(s, 300)))
                     .collect(),
             ),
         ),
@@ -66,7 +67,7 @@ pub fn run() -> Result<Value, String> {
             Value::Array(
                 scan.warnings
                     .iter()
-                    .map(Value::str)
+                    .map(|s| Value::str(fsx::clip(s, 300)))
                     .collect(),
             ),
         ),
@@ -75,7 +76,7 @@ pub fn run() -> Result<Value, String> {
             Value::Array(
                 scan.strays
                     .iter()
-                    .map(Value::str)
+                    .map(|s| Value::str(fsx::clip(s, 300)))
                     .collect(),
             ),
         ),

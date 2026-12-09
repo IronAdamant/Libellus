@@ -361,7 +361,10 @@ pub(crate) fn parse_flags(params: &[Param], argv: &[String]) -> Result<Value, St
 
 /// A batch argument, or the outline, can come from a file with `--NAME-file`.
 fn file_flag(p: &Param) -> bool {
-    matches!(p.kind, Kind::Objects(..) | Kind::Batch(..) | Kind::Object(_)) || p.name == "outline"
+    matches!(
+        p.kind,
+        Kind::Objects(..) | Kind::Batch(..) | Kind::Object(_)
+    ) || p.name == "outline"
 }
 
 /// Largest file `--NAME-file` reads, the same as one MCP line.

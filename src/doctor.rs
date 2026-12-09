@@ -216,6 +216,7 @@ pub fn run(a: &Args) -> Result<Value, String> {
     ]))
 }
 
+/// At most ten items, each whole, then how many more there are.
 fn first_ten(items: &[String]) -> String {
     let mut shown: Vec<String> = items.iter().take(10).cloned().collect();
     if items.len() > 10 {
@@ -366,5 +367,20 @@ mod tests {
         let long = format!("C:\\{}\\.libellus", "x".repeat(170));
         let c = super::path_length(&long);
         assert!(!c.ok && c.fix.unwrap().contains("shorter"));
+    }
+
+    #[test]
+    fn each_listed_problem_is_whole() {
+        let long = format!(
+            "corrupt note a ({}): bad frontmatter line",
+            "d/".repeat(200)
+        );
+        let shown = super::first_ten(std::slice::from_ref(&long));
+        assert_eq!(shown, long);
+        let many: Vec<String> = (0..12).map(|i| format!("p{i}")).collect();
+        assert_eq!(
+            super::first_ten(&many),
+            "p0; p1; p2; p3; p4; p5; p6; p7; p8; p9; and 2 more"
+        );
     }
 }
