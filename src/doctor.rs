@@ -117,7 +117,7 @@ pub fn run(a: &Args) -> Result<Value, String> {
                 "stray_files",
                 format!(
                     "temp files over an hour old or lock files from Libellus 1.3: {}",
-                    clip_list(&leftovers)
+                    first_ten(&leftovers)
                 ),
                 "run libellus doctor --fix (or libellus check), which removes only those files; the lock files in locks/ stay".into(),
             )
@@ -131,11 +131,11 @@ pub fn run(a: &Args) -> Result<Value, String> {
                     notes.push(format!(
                         "{} note(s) changed outside Libellus since their stamp (drifted): {}",
                         scan.drifted.len(),
-                        clip_list(&scan.drifted)
+                        first_ten(&scan.drifted)
                     ));
                 }
                 if !scan.warnings.is_empty() {
-                    notes.push(clip_list(&scan.warnings));
+                    notes.push(first_ten(&scan.warnings));
                 }
                 if problems.is_empty() && !notes.is_empty() {
                     Check {
@@ -161,7 +161,7 @@ pub fn run(a: &Args) -> Result<Value, String> {
                 } else {
                     fail(
                         "store_files",
-                        clip_list(&problems),
+                        first_ten(&problems),
                         "each problem names its file. Fix or remove that file by hand; Libellus never resets a damaged file. Then run libellus check".into(),
                     )
                 }
@@ -216,8 +216,8 @@ pub fn run(a: &Args) -> Result<Value, String> {
     ]))
 }
 
-fn clip_list(items: &[String]) -> String {
-    let mut shown: Vec<String> = items.iter().take(10).map(|s| fsx::clip(s, 300)).collect();
+fn first_ten(items: &[String]) -> String {
+    let mut shown: Vec<String> = items.iter().take(10).cloned().collect();
     if items.len() > 10 {
         shown.push(format!("and {} more", items.len() - 10));
     }

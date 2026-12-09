@@ -1,18 +1,29 @@
 //! `libellus_note` and `libellus_resolve`, one at a time or in a batch.
 //!
-//! A batch is checked whole before anything is written: one bad item means
-//! no file changes, and the error names every bad item. Then the items are
-//! written in order. A write that fails part way stops the batch, and the
-//! error names the items already written.
+//! Each item of a batch is checked before anything is written. A bad item
+//! is refused alone: the good items are written in order, and the reply
+//! opens with `partial` and lists each refused item under `refused` (its
+//! index, the start of its text, the reason and the limit it broke), so
+//! only those are sent again. When every item is bad, nothing is written
+//! and the call fails naming each. An array that does not fit (over 50
+//! items) refuses the call. A write that fails part way stops the batch,
+//! and the error names the items already written.
+//!
+//! A new open question is compared with the agent's open questions; the
+//! reply names any that look the same (`similar`), so the writer can
+//! resolve one. Nothing is dropped or merged on write.
 
 use crate::fsx;
 use crate::json::Value;
 use crate::note::{self, Note};
 use crate::store::{Locked, Store};
-use crate::tool::{field, field_list, field_str, Args};
+use crate::tool::{field, field_list, field_str, Args, MAX_STRING};
 
 /// Most notes or resolves in one call.
 pub const MAX_BATCH: usize = 50;
+
+/// Characters of an item's text quoted back in a refusal.
+const START_CHARS: usize = 60;
 
 /// One note to write, checked.
 struct NewNote {
@@ -23,6 +34,76 @@ struct NewNote {
     body: String,
     evidence: Vec<String>,
     tags: Vec<String>,
+}
+
+/// A batch item refused before anything was written.
+struct Refused {
+    index: usize,
+    /// The note id, for a resolve item.
+    id: Option<String>,
+    /// The start of the item's text (summary or outcome).
+    start: String,
+    reason: String,
+}
+
+impl Refused {
+    fn new(index: usize, id: Option<&str>, text: Option<&str>, reason: String) -> Refused {
+        Refused {
+            index,
+            id: id.map(str::to_string),
+            start: crate::text::clip(text.unwrap_or_default(), START_CHARS),
+            reason,
+        }
+    }
+
+    /// The limit the item broke, when it broke one.
+    fn limit(&self) -> Option<usize> {
+        if self
+            .reason
+            .contains(&format!("longer than {} characters", note::MAX_SUMMARY))
+        {
+            Some(note::MAX_SUMMARY)
+        } else if self
+            .reason
+            .contains(&format!("longer than {MAX_STRING} bytes"))
+        {
+            Some(MAX_STRING)
+        } else {
+            None
+        }
+    }
+
+    fn to_value(&self) -> Value {
+        let mut p = vec![("index", Value::uint(self.index as u64))];
+        if let Some(id) = &self.id {
+            p.push(("id", Value::str(id)));
+        }
+        p.push(("start", Value::str(&self.start)));
+        p.push(("reason", Value::str(&self.reason)));
+        if let Some(limit) = self.limit() {
+            p.push(("limit", Value::uint(limit as u64)));
+        }
+        Value::obj(p)
+    }
+
+    /// `notes[2] "The owner noted...": reason`
+    fn line(&self, what: &str) -> String {
+        let label = match &self.id {
+            Some(id) if !id.is_empty() => format!(" (id {id})"),
+            _ => String::new(),
+        };
+        format!(
+            "{what}[{}]{label} \"{}\": {}",
+            self.index, self.start, self.reason
+        )
+    }
+}
+
+/// The reply's opening line for a batch with refused items.
+fn partial_line(verb: &str, done: usize, total: usize, what: &str, refused: usize) -> String {
+    format!(
+        "{verb} {done} of {total} {what}; {refused} refused and NOT written (see refused). Send only those again, fixed."
+    )
 }
 
 const SINGLE: &[&str] = &[
@@ -54,15 +135,19 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
             a.list("evidence").iter().map(|s| s.to_string()).collect(),
             a.list("tags").iter().map(|s| s.to_string()).collect(),
         )?;
+        let mut likeness = Likeness::new(store, agent, std::slice::from_ref(&new));
         let seq = crate::seq::alloc_seqs(store, agent, 1)?;
         let (id, status, stamp) = write_new(&notes_dir, agent, &new, seq)?;
-        return Ok(Value::obj(vec![
-            ("ref", Value::String(note::note_ref(agent, &id))),
-            ("id", Value::String(id)),
-            ("kind", Value::String(new.kind)),
-            ("status", Value::String(status)),
-            ("stamp", Value::String(stamp)),
-        ]));
+        likeness.check(&id, &new);
+        let mut pairs = vec![
+            ("ref".to_string(), Value::String(note::note_ref(agent, &id))),
+            ("id".to_string(), Value::String(id)),
+            ("kind".to_string(), Value::String(new.kind)),
+            ("status".to_string(), Value::String(status)),
+            ("stamp".to_string(), Value::String(stamp)),
+        ];
+        likeness.add_to(&mut pairs);
+        return Ok(Value::Object(pairs));
     };
     if let Some(extra) = SINGLE.iter().find(|k| a.has(k)) {
         return Err(format!(
@@ -72,51 +157,60 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
     if items.is_empty() {
         return Err("notes is empty; pass at least one note".into());
     }
-    let mut batch = Vec::new();
-    let mut bad = Vec::new();
+    let mut batch: Vec<NewNote> = Vec::new();
+    let mut at: Vec<usize> = Vec::new();
+    let mut refused = Vec::new();
     for (i, item) in items.iter().enumerate() {
-        let made = check_new(
-            field_str(item, "kind").unwrap_or_default(),
-            field_str(item, "status"),
-            field_str(item, "summary").unwrap_or_default(),
-            field_str(item, "body"),
-            field_str(item, "id"),
-            field_list(item, "evidence").unwrap_or_default(),
-            field_list(item, "tags").unwrap_or_default(),
-        )
-        .and_then(|n| {
-            if let Some(id) = &n.id {
-                if batch.iter().any(|o: &NewNote| o.id.as_deref() == Some(id)) {
-                    return Err(format!("id \"{id}\" appears twice in this batch"));
+        let made = crate::tool::check_item(crate::tools::NOTE_FIELDS, item)
+            .and_then(|()| {
+                check_new(
+                    field_str(item, "kind").unwrap_or_default(),
+                    field_str(item, "status"),
+                    field_str(item, "summary").unwrap_or_default(),
+                    field_str(item, "body"),
+                    field_str(item, "id"),
+                    field_list(item, "evidence").unwrap_or_default(),
+                    field_list(item, "tags").unwrap_or_default(),
+                )
+            })
+            .and_then(|n| {
+                if let Some(id) = &n.id {
+                    if batch.iter().any(|o| o.id.as_deref() == Some(id)) {
+                        return Err(format!("id \"{id}\" appears twice in this batch"));
+                    }
+                    let path = note::note_path(store, agent, id)?;
+                    if fsx::path_exists_nofollow(&path) {
+                        return Err(format!(
+                            "note \"{id}\" already exists. Read it with libellus_get, or pass a new id."
+                        ));
+                    }
                 }
-                let path = note::note_path(store, agent, id)?;
-                if fsx::path_exists_nofollow(&path) {
-                    return Err(format!(
-                        "note \"{id}\" already exists. Read it with libellus_get, or pass a new id."
-                    ));
-                }
-            }
-            Ok(n)
-        });
+                Ok(n)
+            });
         match made {
-            Ok(n) => batch.push(n),
-            Err(e) => bad.push(format!("notes[{i}]: {e}")),
+            Ok(n) => {
+                batch.push(n);
+                at.push(i);
+            }
+            Err(e) => refused.push(Refused::new(i, None, summary_text(item), e)),
         }
     }
-    if !bad.is_empty() {
+    if batch.is_empty() {
         return Err(format!(
             "nothing written: {} of {} notes are invalid. {}",
-            bad.len(),
+            refused.len(),
             items.len(),
-            bad.join("; ")
+            lines("notes", &refused)
         ));
     }
+    let mut likeness = Likeness::new(store, agent, &batch);
     let first = crate::seq::alloc_seqs(store, agent, batch.len() as u64)?;
     let mut written = Vec::new();
     let mut rows = Vec::new();
     for (i, new) in batch.iter().enumerate() {
         match write_new(&notes_dir, agent, new, first + i as u64) {
             Ok((id, _, stamp)) => {
+                likeness.check(&id, new);
                 rows.push(Value::obj(vec![
                     ("id", Value::str(&id)),
                     ("ref", Value::String(note::note_ref(agent, &id))),
@@ -124,35 +218,175 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
                 ]));
                 written.push(id);
             }
-            Err(e) => return Err(partial("notes", "written", &written, i, batch.len(), &e)),
+            Err(e) => {
+                let stop = Stop {
+                    what: "notes",
+                    verb: "written",
+                    total: items.len(),
+                };
+                return Err(stop.message(&written, at[i], &at[i + 1..], &refused, &e));
+            }
         }
     }
-    Ok(Value::obj(vec![
-        ("written", Value::uint(written.len() as u64)),
-        (
-            "ids",
-            Value::Array(written.into_iter().map(Value::String).collect()),
-        ),
-        ("notes", Value::Array(rows)),
-    ]))
+    let mut pairs = Vec::new();
+    if !refused.is_empty() {
+        pairs.push((
+            "partial".to_string(),
+            Value::String(partial_line(
+                "wrote",
+                written.len(),
+                items.len(),
+                "notes",
+                refused.len(),
+            )),
+        ));
+    }
+    pairs.push(("written".to_string(), Value::uint(written.len() as u64)));
+    pairs.push((
+        "ids".to_string(),
+        Value::Array(written.into_iter().map(Value::String).collect()),
+    ));
+    pairs.push(("notes".to_string(), Value::Array(rows)));
+    if !refused.is_empty() {
+        pairs.push((
+            "refused".to_string(),
+            Value::Array(refused.iter().map(Refused::to_value).collect()),
+        ));
+    }
+    likeness.add_to(&mut pairs);
+    Ok(Value::Object(pairs))
 }
 
-/// The error for a batch that stopped part way.
-fn partial(what: &str, verb: &str, done: &[String], at: usize, total: usize, e: &str) -> String {
-    let list = if done.is_empty() {
-        "none".to_string()
-    } else {
-        done.join(", ")
-    };
-    let rest = if at + 1 < total {
-        format!(" {what}[{}..{}] were not tried.", at + 1, total - 1)
-    } else {
-        String::new()
-    };
-    format!(
-        "batch stopped at {what}[{at}]: {e}. {verb} {} of {total}: {list}.{rest}",
-        done.len()
-    )
+/// The summary of a raw batch item, when it is a string.
+fn summary_text(item: &Value) -> Option<&str> {
+    field_str(item, "summary")
+}
+
+fn lines(what: &str, refused: &[Refused]) -> String {
+    refused
+        .iter()
+        .map(|r| r.line(what))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// New open questions compared with the agent's open questions and with
+/// each other, for the `similar` hint.
+struct Likeness {
+    /// (id, summary, words) of every open question seen so far.
+    open: Vec<(String, String, Vec<String>)>,
+    hints: Vec<String>,
+    error: Option<String>,
+}
+
+impl Likeness {
+    /// Reads the agent's open questions only when `batch` holds one.
+    fn new(store: &Store, agent: &str, batch: &[NewNote]) -> Likeness {
+        let mut l = Likeness {
+            open: Vec::new(),
+            hints: Vec::new(),
+            error: None,
+        };
+        if !batch.iter().any(is_open_question) {
+            return l;
+        }
+        match note::load_all(store, agent) {
+            Ok(loaded) => {
+                l.open = loaded
+                    .notes
+                    .into_iter()
+                    .rev()
+                    .filter(|n| n.kind == "question" && n.status == "open")
+                    .map(|n| {
+                        let words = crate::similar::words(&n.summary);
+                        (n.id, n.summary, words)
+                    })
+                    .collect();
+            }
+            Err(e) => l.error = Some(format!("similar open questions not checked: {e}")),
+        }
+        l
+    }
+
+    /// Note the open questions `new` (just written as `id`) looks like.
+    fn check(&mut self, id: &str, new: &NewNote) {
+        if !is_open_question(new) || self.error.is_some() {
+            return;
+        }
+        let words = crate::similar::words(&new.summary);
+        for (other, summary, w) in &self.open {
+            if crate::similar::same_question(w, &words) {
+                self.hints.push(format!(
+                    "{id}: similar open question {other}: {summary}"
+                ));
+            }
+        }
+        self.open
+            .insert(0, (id.to_string(), new.summary.clone(), words));
+    }
+
+    fn add_to(self, pairs: &mut Vec<(String, Value)>) {
+        if !self.hints.is_empty() {
+            pairs.push((
+                "similar".to_string(),
+                Value::Array(self.hints.into_iter().map(Value::String).collect()),
+            ));
+            pairs.push((
+                "next".to_string(),
+                Value::String(format!(
+                    "If they ask the same thing, resolve one with {}.",
+                    crate::tool::seen("libellus_resolve")
+                )),
+            ));
+        }
+        if let Some(e) = self.error {
+            pairs.push(("warnings".to_string(), Value::Array(vec![Value::String(e)])));
+        }
+    }
+}
+
+fn is_open_question(n: &NewNote) -> bool {
+    n.kind == "question" && n.status == "open"
+}
+
+/// The error for a batch whose write failed part way: what was written,
+/// what was not tried, and what was refused before writing.
+struct Stop<'a> {
+    what: &'a str,
+    verb: &'a str,
+    total: usize,
+}
+
+impl Stop<'_> {
+    fn message(
+        &self,
+        done: &[String],
+        at: usize,
+        not_tried: &[usize],
+        refused: &[Refused],
+        e: &str,
+    ) -> String {
+        let what = self.what;
+        let list = if done.is_empty() {
+            "none".to_string()
+        } else {
+            done.join(", ")
+        };
+        let mut msg = format!(
+            "batch stopped at {what}[{at}]: {e}. {} {} of {}: {list}.",
+            self.verb,
+            done.len(),
+            self.total
+        );
+        if !not_tried.is_empty() {
+            let rest: Vec<String> = not_tried.iter().map(|i| format!("{what}[{i}]")).collect();
+            msg.push_str(&format!(" Not tried: {}.", rest.join(", ")));
+        }
+        if !refused.is_empty() {
+            msg.push_str(&format!(" Refused before writing: {}", lines(what, refused)));
+        }
+        msg
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -291,39 +525,46 @@ pub fn resolve(a: &Args) -> Result<Value, String> {
     if items.is_empty() {
         return Err("items is empty; pass at least one {id, outcome}".into());
     }
-    let mut bad = Vec::new();
+    let mut refused = Vec::new();
+    let mut good: Vec<usize> = Vec::new();
     let mut seen: Vec<&str> = Vec::new();
     for (i, item) in items.iter().enumerate() {
         let id = field_str(item, "id").unwrap_or_default();
-        let outcome = field_str(item, "outcome").unwrap_or_default();
-        let supersede = field(item, "supersede").and_then(Value::as_bool);
+        let outcome = field_str(item, "outcome");
         let check = (|| -> Result<(), String> {
+            crate::tool::check_item(crate::tools::RESOLVE_FIELDS, item)?;
             if seen.contains(&id) {
                 return Err(format!("id \"{id}\" appears twice in this batch"));
             }
-            note::validate_outcome(outcome)?;
+            note::validate_outcome(outcome.unwrap_or_default())?;
             let n = note::load_one(&store, agent, id)?;
-            if n.status == "resolved" && !wants_supersede(outcome, supersede) {
+            let supersede = field(item, "supersede").and_then(Value::as_bool);
+            if n.status == "resolved" && !wants_supersede(outcome.unwrap_or_default(), supersede)
+            {
                 return Err(already_resolved(id));
             }
             Ok(())
         })();
-        seen.push(id);
-        if let Err(e) = check {
-            bad.push(format!("items[{i}]: {e}"));
+        match check {
+            Ok(()) => {
+                good.push(i);
+                seen.push(id);
+            }
+            Err(e) => refused.push(Refused::new(i, Some(id), outcome, e)),
         }
     }
-    if !bad.is_empty() {
+    if good.is_empty() {
         return Err(format!(
             "nothing written: {} of {} items are invalid. {}",
-            bad.len(),
+            refused.len(),
             items.len(),
-            bad.join("; ")
+            lines("items", &refused)
         ));
     }
     let mut done = Vec::new();
     let mut rows = Vec::new();
-    for (i, item) in items.iter().enumerate() {
+    for (k, &i) in good.iter().enumerate() {
+        let item = &items[i];
         let id = field_str(item, "id").unwrap_or_default();
         let outcome = field_str(item, "outcome").unwrap_or_default();
         let supersede = field(item, "supersede").and_then(Value::as_bool);
@@ -341,13 +582,38 @@ pub fn resolve(a: &Args) -> Result<Value, String> {
                 rows.push(Value::obj(row));
                 done.push(n.id);
             }
-            Err(e) => return Err(partial("items", "resolved", &done, i, items.len(), &e)),
+            Err(e) => {
+                let stop = Stop {
+                    what: "items",
+                    verb: "resolved",
+                    total: items.len(),
+                };
+                return Err(stop.message(&done, i, &good[k + 1..], &refused, &e));
+            }
         }
     }
-    Ok(Value::obj(vec![
-        ("resolved", Value::uint(rows.len() as u64)),
-        ("notes", Value::Array(rows)),
-    ]))
+    let mut pairs = Vec::new();
+    if !refused.is_empty() {
+        pairs.push((
+            "partial",
+            Value::String(partial_line(
+                "resolved",
+                rows.len(),
+                items.len(),
+                "items",
+                refused.len(),
+            )),
+        ));
+    }
+    pairs.push(("resolved", Value::uint(rows.len() as u64)));
+    pairs.push(("notes", Value::Array(rows)));
+    if !refused.is_empty() {
+        pairs.push((
+            "refused",
+            Value::Array(refused.iter().map(Refused::to_value).collect()),
+        ));
+    }
+    Ok(Value::obj(pairs))
 }
 
 fn wants_supersede(outcome: &str, flag: Option<bool>) -> bool {

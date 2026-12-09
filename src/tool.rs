@@ -15,8 +15,13 @@ pub enum Kind {
     /// One JSON object whose keys are these parameters.
     Object(&'static [Param]),
     /// An array of up to `max` JSON objects whose keys are these parameters.
-    /// This is how a tool takes a batch in one call.
+    /// This is how a tool takes a batch in one call. One bad item refuses
+    /// the call.
     Objects(&'static [Param], usize),
+    /// The same schema as `Objects`, but only the array and its length are
+    /// checked here: the tool checks each item with `check_item`, so one bad
+    /// item is refused alone and the rest can be written.
+    Batch(&'static [Param], usize),
 }
 
 #[derive(Debug)]
@@ -155,7 +160,7 @@ fn param_schema(p: &Param) -> Value {
             Kind::Str => "string",
             Kind::UInt => "integer",
             Kind::Bool => "boolean",
-            Kind::StrList | Kind::Objects(..) => "array",
+            Kind::StrList | Kind::Objects(..) | Kind::Batch(..) => "array",
             Kind::Object(_) => "object",
         }),
     )];
@@ -175,7 +180,7 @@ fn param_schema(p: &Param) -> Value {
                 }
             }
         }
-        Kind::Objects(fields, max) => {
+        Kind::Objects(fields, max) | Kind::Batch(fields, max) => {
             f.push(("items", Value::obj(object_schema(fields))));
             f.push(("maxItems", Value::uint(max as u64)));
         }
@@ -214,6 +219,18 @@ fn object_schema(params: &[Param]) -> Vec<(&'static str, Value)> {
         s.push(("required", Value::Array(required)));
     }
     s
+}
+
+/// Check one item of a `Batch` argument against its fields. The error does
+/// not name the item; the caller does.
+pub fn check_item(params: &[Param], v: &Value) -> Result<(), String> {
+    check_object(params, v, "").map_err(|e| {
+        e.strip_prefix(": ")
+            .or_else(|| e.strip_prefix('.'))
+            .or_else(|| e.strip_prefix(" "))
+            .unwrap_or(&e)
+            .to_string()
+    })
 }
 
 /// Check one nested object against `params`. `at` names it in errors
@@ -380,6 +397,16 @@ fn check_value(p: &Param, v: &Value) -> Result<(), String> {
                 ))
             }
         }
-        (Kind::Objects(..), _) => bad("an array of objects"),
+        (Kind::Batch(_, max), Value::Array(items)) => {
+            if items.len() > *max {
+                return Err(format!(
+                    "{} has {} items; at most {max} fit in one call",
+                    p.name,
+                    items.len()
+                ));
+            }
+            Ok(())
+        }
+        (Kind::Objects(..) | Kind::Batch(..), _) => bad("an array of objects"),
     }
 }

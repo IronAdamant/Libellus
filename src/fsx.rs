@@ -368,14 +368,9 @@ pub fn slug_from(text: &str, n: u32, fallback: &str) -> String {
     }
 }
 
+/// A value echoed in an error, at most `max` characters (see `text::clip`).
 pub fn clip(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let mut t: String = s.chars().take(max).collect();
-        t.push_str("...");
-        t
-    }
+    crate::text::clip(s, max)
 }
 
 /// Join `segments` under `base`. `.`, `..`, empty segments, and any symlink
