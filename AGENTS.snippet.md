@@ -10,7 +10,15 @@ writes a Relatum note. Libellus does not call a model.
 - Close a question with `libellus_resolve` and a one-line outcome. A note that
   is already resolved stays as it is.
 - Batch: `libellus_note` takes `notes` (up to 50) and `libellus_resolve`
-  takes `items`. One call for several costs one turn.
+  takes `items`. One call for several costs one turn. A bad item is refused
+  alone: when the reply starts with `partial`, the items under `refused`
+  were NOT written; fix and send only those. `libellus_plan` stays all or
+  nothing.
+- When a new question's reply names a `similar` open question, resolve the
+  one you no longer need. When the brief lists "Looks answered", check each
+  and run the resolve call it gives if it is right. A state line saying it is
+  older than the newest decision, or a task marked `stale`, means write a
+  fresh `context` note or set the task.
 - Point at proof instead of copying it: `evidence: ["trammel:plan-3/step-2"]`.
 - The board is shared by every agent: the main agent plans a project with
   `libellus_plan` (an `outline` makes a whole tree in one call) and sets

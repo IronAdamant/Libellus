@@ -1,20 +1,43 @@
 //! The session brief: what an agent still needs after compaction.
 //!
-//! Sections are capped by `max_items` (at most 50) and the text is capped at
-//! 8 KiB. Open questions, decisions, findings and task costs are newest
-//! first, so a host that cuts the tail keeps the latest items. A ledger that
-//! cannot be read does not blank the notes: costs are zero and `ledger_error`
-//! says why.
+//! Sections are capped by `max_items` (at most 50) and the text by 8 KiB.
+//! Open questions, decisions, findings and task costs are newest first, so a
+//! host that cuts the tail keeps the latest items. Every line ends in its
+//! age (`(5d)`). Text is never cut inside a line: when the brief does not
+//! fit, it is composed again with fewer items per section, and the state
+//! note's body is kept as whole lines and sentences with the call that
+//! returns the rest. A ledger that cannot be read does not blank the notes:
+//! costs are zero and `ledger_error` says why.
+//!
+//! The brief also points at stale state: a state note older than the newest
+//! decision says so, one past `LIBELLUS_STATE_DAYS` is left out with one
+//! line naming it, and a `doing` task unchanged for `LIBELLUS_DOING_DAYS` is
+//! marked stale. Open questions that look alike fold into one line, and an
+//! open question that a newer decision looks like it answers is listed under
+//! "Looks answered" with the ready `libellus_resolve` call. Both are
+//! suggestions: the brief never writes.
 
+use crate::age::{self, Settings};
 use crate::json::Value;
 use crate::ledger::{self, Totals};
 use crate::note::{self, Note};
+use crate::similar;
 use crate::store::Store;
 use crate::tool::Args;
 
 const MAX_ITEMS: usize = 50;
 const MAX_TEXT: usize = 8192;
+/// Most characters of the state note's body in the brief.
 const STATE_CHARS: usize = 500;
+/// Most "Looks answered" lines in the text.
+const ANSWERED_LINES: usize = 3;
+/// Most open questions folded by likeness and checked against decisions;
+/// older ones are listed as they are.
+const MAX_COMPARED: usize = 1000;
+/// Most recent decisions checked as answers.
+const MAX_ANSWERS: usize = 200;
+/// Most similar ids named on a folded line.
+const FOLD_IDS: usize = 3;
 
 pub fn run(a: &Args) -> Result<Value, String> {
     let agent = a.str("agent").unwrap_or_default();
@@ -40,7 +63,6 @@ pub fn run(a: &Args) -> Result<Value, String> {
     } else {
         requested.min(MAX_ITEMS)
     };
-    let mut truncated = requested > MAX_ITEMS;
     let loaded = note::load_all(&store, agent)?;
     let notes = loaded.notes;
     let (totals, tasks, entry_count, ledger_error, ledger_warnings) =
@@ -70,44 +92,6 @@ pub fn run(a: &Args) -> Result<Value, String> {
                 Vec::new(),
             ),
         };
-
-    let (open, open_total) = newest(&notes, |n| n.kind == "question" && n.status == "open", max);
-    let (decisions, decision_total) =
-        newest(&notes, |n| n.kind == "decision" && !n.superseded, max);
-    let (replaced, replaced_total) = newest(&notes, |n| n.kind == "decision" && n.superseded, max);
-    let (dead_ends, dead_total) = newest(&notes, |n| n.kind == "dead-end", max);
-    let (findings, finding_total) = newest(&notes, |n| n.kind == "finding", max);
-    let context = notes.iter().rev().find(|n| n.kind == "context");
-    if open_total > open.len()
-        || decision_total > decisions.len()
-        || replaced_total > replaced.len()
-        || dead_total > dead_ends.len()
-        || finding_total > findings.len()
-        || tasks.len() > max
-    {
-        truncated = true;
-    }
-    let shown_tasks = tasks.len().min(max);
-
-    let mut text = format!("# Libellus brief for {agent}\n\n## Current state\n");
-    match context {
-        Some(note) => {
-            text.push_str(&format!("- {}: {}\n", note.id, note.summary));
-            if !note.body.is_empty() {
-                let (body, cut) = clip_chars(&note.body, STATE_CHARS);
-                text.push_str(&format!("  {body}\n"));
-                if cut {
-                    text.push_str(&format!(
-                        "  Body cut at {STATE_CHARS} characters. Read it with libellus_get.\n"
-                    ));
-                }
-            }
-        }
-        None => {
-            text.push_str("- none. Write the latest state with libellus_note --kind context.\n");
-        }
-    }
-    text.push('\n');
     let enabled = crate::groups::enabled(
         crate::tools::TOOLS,
         "libellus",
@@ -116,169 +100,68 @@ pub fn run(a: &Args) -> Result<Value, String> {
     );
     let board_on = enabled.tools.iter().any(|t| t.group == "board");
     let ledger_on = enabled.tools.iter().any(|t| t.group == "ledger");
-    let mut board_value = None;
-    let mut board_error = None;
-    let mut board_open_mine = 0;
-    if board_on {
-        match crate::board::load(&store) {
-            Ok(live) => {
-                let archived = crate::board_view::archived_count(&store);
-                let sec = crate::board_view::section(&live, archived, agent, max);
-                text.push_str(&sec.text);
-                text.push('\n');
-                truncated |= sec.truncated;
-                board_open_mine = sec.open_mine;
-                board_value = Some(sec.value);
-            }
-            Err(e) => {
-                text.push_str(&format!("## Board\n- cannot read the board: {e}\n\n"));
-                board_error = Some(e);
-            }
-        }
-    }
-    if open_total > open.len() {
-        text.push_str(&format!(
-            "## Open questions ({open_total}, showing {})\n",
-            open.len()
-        ));
-    } else {
-        text.push_str(&format!("## Open questions ({open_total})\n"));
-    }
-    for note in &open {
-        text.push_str(&format!("- {}: {}\n", note.id, note.summary));
-    }
-    if open_total > open.len() {
-        text.push_str(&format!(
-            "Showing the newest {} of {open_total}. {} older questions omitted.\n",
-            open.len(),
-            open_total - open.len()
-        ));
-    }
-    text.push_str("\n## Recent decisions\n");
-    for note in &decisions {
-        text.push_str(&format!("- {}: {}\n", note.id, note.summary));
-    }
-    if decision_total > decisions.len() {
-        text.push_str(&format!(
-            "Showing the newest {} of {decision_total} current decisions.\n",
-            decisions.len()
-        ));
-    }
-    if replaced_total > 0 {
-        text.push_str("\n## Replaced decisions\n");
-        for note in &replaced {
-            text.push_str(&format!("- {}: {} (replaced)\n", note.id, note.summary));
-        }
-        if replaced_total > replaced.len() {
-            text.push_str(&format!(
-                "Showing the newest {} of {replaced_total} replaced decisions.\n",
-                replaced.len()
-            ));
-        }
-    }
-    text.push_str("\n## Dead ends\n");
-    for note in &dead_ends {
-        text.push_str(&format!("- {}: {}\n", note.id, note.summary));
-    }
-    if !findings.is_empty() {
-        text.push_str("\n## Recent findings\n");
-        for note in &findings {
-            text.push_str(&format!("- {}: {}\n", note.id, note.summary));
-        }
-        if finding_total > findings.len() {
-            text.push_str(&format!(
-                "Showing the newest {} of {finding_total} findings.\n",
-                findings.len()
-            ));
-        }
-    }
-    let entries = if entry_count == 1 { "entry" } else { "entries" };
-    text.push_str(&format!(
-        "\n## Costs\n- total: {} in, {} out tokens, {} micro-USD ({entry_count} ledger {entries})\n",
-        totals.tokens_in, totals.tokens_out, totals.cost_micro_usd
-    ));
-    for (task, row) in tasks.iter().take(max) {
-        text.push_str(&format!(
-            "- {task}: {} in, {} out, {} micro-USD\n",
-            row.tokens_in, row.tokens_out, row.cost_micro_usd
-        ));
-    }
-    if tasks.len() > shown_tasks {
-        let rest = if ledger_on {
-            format!(" The rest are in {}.", crate::tool::seen("libellus_ledger"))
-        } else {
-            String::new()
-        };
-        text.push_str(&format!(
-            "Showing {shown_tasks} of {} tasks, newest spend first.{rest}\n",
-            tasks.len()
-        ));
-    }
+    let board = board_on.then(|| {
+        crate::board::load(&store).map(|live| (live, crate::board_view::archived_count(&store)))
+    });
+    let now = crate::fsx::now_secs();
+    let settings = Settings::from_env();
     let spend_watch = if ledger_on {
-        crate::meter::brief_lines(
-            &store,
-            &crate::meter::Settings::from_env(),
-            crate::fsx::now_secs(),
-        )
+        crate::meter::brief_lines(&store, &crate::meter::Settings::from_env(), now)
     } else {
         Vec::new()
     };
-    for line in &spend_watch {
-        text.push_str(&format!("\nSpend: {line}\n"));
-    }
-    let drifted: Vec<&str> = notes
-        .iter()
-        .filter(|n| n.drifted)
-        .map(|n| n.id.as_str())
-        .collect();
-    if let Some(line) = drifted_line(&drifted) {
-        text.push_str(&format!("\n{line}\n"));
-    }
-    for warning in loaded.warnings.iter().chain(ledger_warnings.iter()) {
-        text.push_str(&format!("\nWarning: {warning}\n"));
-    }
-    if let Some(err) = &ledger_error {
-        text.push_str(&format!("\nLedger: {err}\n"));
-    }
-
-    let mut next_bits = Vec::new();
-    if board_open_mine > 0 {
-        next_bits.push("tick off a task with libellus_plan");
-    }
-    if !open.is_empty() {
-        next_bits.push("resolve an open question with libellus_resolve");
-    }
-    let unshared = decisions
-        .iter()
-        .chain(dead_ends.iter())
-        .any(|n| n.promoted.is_none());
-    if unshared {
-        next_bits.push("share a note with libellus_promote");
-    }
-    let next = if next_bits.is_empty() {
-        String::new()
-    } else {
-        format!("\nNext: {}.\n", next_bits.join("; "))
+    let mut warnings = loaded.warnings;
+    warnings.extend(ledger_warnings);
+    let view = View::new(&notes, now, settings);
+    let parts = Parts {
+        agent,
+        view: &view,
+        board: board.as_ref(),
+        totals: &totals,
+        tasks: &tasks,
+        entry_count,
+        ledger_on,
+        ledger_error: ledger_error.as_deref(),
+        spend_watch: &spend_watch,
+        warnings: &warnings,
+        now,
+        settings,
     };
-    let notice = format!(
-        "\nBrief truncated at {MAX_TEXT} bytes. Call libellus_ls or libellus_get for the rest.\n"
-    );
-    if text.len() + next.len() > MAX_TEXT {
-        let room = MAX_TEXT.saturating_sub(next.len() + notice.len());
-        truncate_text(&mut text, room);
+
+    // Fewer items per section until the text fits; whole lines only.
+    let mut shown = max;
+    let mut out = compose(&parts, shown, false);
+    while out.len() > MAX_TEXT && shown > 1 {
+        shown -= 1;
+        out = compose(&parts, shown, true);
+    }
+    let mut truncated = requested > MAX_ITEMS || shown < max || out.truncated;
+    let mut text = out.text.clone();
+    if out.len() > MAX_TEXT {
+        let notice = format!(
+            "\nBrief cut after a whole line to fit {MAX_TEXT} bytes. Call libellus_ls or libellus_get for the rest.\n"
+        );
+        let room = MAX_TEXT.saturating_sub(out.next.len() + notice.len());
+        cut_whole_lines(&mut text, room);
         text.push_str(&notice);
         truncated = true;
     }
-    text.push_str(&next);
+    text.push_str(&out.next);
 
+    let (open_groups, open_total) = view.open_page(shown);
+    let decisions = newest(&view.decisions, shown);
+    let replaced = newest(&view.replaced, shown);
+    let dead_ends = newest(&view.dead_ends, shown);
+    let findings = newest(&view.findings, shown);
     let task_rows: Vec<(String, Value)> = tasks
         .iter()
-        .take(max)
+        .take(shown)
         .map(|(key, row)| (key.clone(), row.to_value()))
         .collect();
+    let shown_tasks = tasks.len().min(shown);
     let mut pairs = vec![
         ("agent".to_string(), Value::str(agent)),
-        ("open_questions".to_string(), notes_json(&open)),
+        ("open_questions".to_string(), groups_json(open_groups)),
         (
             "open_questions_total".to_string(),
             Value::uint(open_total as u64),
@@ -287,7 +170,7 @@ pub fn run(a: &Args) -> Result<Value, String> {
         ("replaced_decisions".to_string(), notes_json(&replaced)),
         ("dead_ends".to_string(), notes_json(&dead_ends)),
         ("recent_findings".to_string(), notes_json(&findings)),
-        ("context".to_string(), context_json(context)),
+        ("context".to_string(), view.context_json()),
         (
             "costs".to_string(),
             Value::obj(vec![
@@ -306,29 +189,58 @@ pub fn run(a: &Args) -> Result<Value, String> {
             Value::String(crate::tool::localize(&text)),
         ),
     ];
+    if let State::Dropped(n) = view.state {
+        pairs.push((
+            "state_left_out".to_string(),
+            Value::obj(vec![
+                ("id", Value::str(&n.id)),
+                ("created", Value::str(&n.created)),
+            ]),
+        ));
+    }
+    if !view.answered.is_empty() {
+        pairs.push((
+            "looks_answered".to_string(),
+            Value::Array(
+                view.answered
+                    .iter()
+                    .take(shown)
+                    .map(|(q, d)| {
+                        Value::obj(vec![
+                            ("question", Value::str(&q.id)),
+                            ("decision", Value::str(&d.id)),
+                            ("outcome", Value::String(answered_outcome(d))),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ));
+    }
     if !spend_watch.is_empty() {
         pairs.push((
             "spend_watch".to_string(),
             Value::Array(spend_watch.iter().map(Value::str).collect()),
         ));
     }
+    let drifted = view.drifted();
     if !drifted.is_empty() {
         pairs.push((
             "drifted".to_string(),
             Value::Array(drifted.iter().map(|id| Value::str(*id)).collect()),
         ));
     }
-    if let Some(b) = board_value {
-        pairs.push(("board".to_string(), b));
-    }
-    if let Some(e) = board_error {
-        pairs.push(("board_error".to_string(), Value::String(e)));
+    match &board {
+        Some(Ok(_)) => {
+            if let Some(b) = out.board_value {
+                pairs.push(("board".to_string(), b));
+            }
+        }
+        Some(Err(e)) => pairs.push(("board_error".to_string(), Value::str(e))),
+        None => {}
     }
     if let Some(err) = ledger_error {
         pairs.push(("ledger_error".to_string(), Value::String(err)));
     }
-    let mut warnings = loaded.warnings;
-    warnings.extend(ledger_warnings);
     if !warnings.is_empty() {
         pairs.push((
             "warnings".to_string(),
@@ -336,6 +248,505 @@ pub fn run(a: &Args) -> Result<Value, String> {
         ));
     }
     Ok(Value::Object(pairs))
+}
+
+/// Everything the text is composed from, read once.
+struct Parts<'a> {
+    agent: &'a str,
+    view: &'a View<'a>,
+    board: Option<&'a Result<(crate::board::Board, usize), String>>,
+    totals: &'a Totals,
+    tasks: &'a [(String, Totals)],
+    entry_count: usize,
+    ledger_on: bool,
+    ledger_error: Option<&'a str>,
+    spend_watch: &'a [String],
+    warnings: &'a [String],
+    now: i64,
+    settings: Settings,
+}
+
+/// What the state section shows.
+enum State<'a> {
+    None,
+    Shown(&'a Note),
+    /// Older than `LIBELLUS_STATE_DAYS`: named, not shown.
+    Dropped(&'a Note),
+}
+
+/// The notes sorted into what the brief shows, newest first, with the
+/// likeness and staleness worked out once.
+struct View<'a> {
+    notes: &'a [Note],
+    /// Open questions, grouped by likeness: the newest of a group first.
+    open: Vec<Vec<&'a Note>>,
+    open_total: usize,
+    decisions: Vec<&'a Note>,
+    replaced: Vec<&'a Note>,
+    dead_ends: Vec<&'a Note>,
+    findings: Vec<&'a Note>,
+    state: State<'a>,
+    /// The newest decision, when the shown state note is a day or more older.
+    state_behind: Option<&'a Note>,
+    /// (open question, the newer decision that looks like its answer).
+    answered: Vec<(&'a Note, &'a Note)>,
+    now: i64,
+}
+
+impl<'a> View<'a> {
+    fn new(notes: &'a [Note], now: i64, settings: Settings) -> View<'a> {
+        let pick = |pred: &dyn Fn(&Note) -> bool| -> Vec<&'a Note> {
+            notes.iter().rev().filter(|n| pred(n)).collect()
+        };
+        let open = pick(&|n| n.kind == "question" && n.status == "open");
+        let decisions = pick(&|n| n.kind == "decision" && !n.superseded);
+        let open_total = open.len();
+        let mut state = match notes.iter().rev().find(|n| n.kind == "context") {
+            Some(n) => State::Shown(n),
+            None => State::None,
+        };
+        let mut state_behind = None;
+        if let State::Shown(n) = state {
+            let limit = settings.state_days as i64 * age::DAY;
+            if age::secs_since(&n.created, now).is_some_and(|s| s > limit) {
+                state = State::Dropped(n);
+            } else if let Some(d) = decisions.first() {
+                let gap = crate::fsx::epoch_of(&d.created)
+                    .zip(crate::fsx::epoch_of(&n.created))
+                    .map(|(d, c)| d - c);
+                if gap.is_some_and(|g| g >= age::DAY) {
+                    state_behind = Some(*d);
+                }
+            }
+        }
+        let answered = looks_answered(notes, &open, &decisions);
+        View {
+            notes,
+            open: fold(open),
+            open_total,
+            replaced: pick(&|n| n.kind == "decision" && n.superseded),
+            dead_ends: pick(&|n| n.kind == "dead-end"),
+            findings: pick(&|n| n.kind == "finding"),
+            decisions,
+            state,
+            state_behind,
+            answered,
+            now,
+        }
+    }
+
+    /// The first `max` groups of open questions and the open total.
+    fn open_page(&self, max: usize) -> (&[Vec<&'a Note>], usize) {
+        (&self.open[..self.open.len().min(max)], self.open_total)
+    }
+
+    fn age(&self, n: &Note) -> String {
+        age::of(&n.created, self.now)
+    }
+
+    fn drifted(&self) -> Vec<&str> {
+        self.notes
+            .iter()
+            .filter(|n| n.drifted)
+            .map(|n| n.id.as_str())
+            .collect()
+    }
+
+    fn context_json(&self) -> Value {
+        let State::Shown(note) = self.state else {
+            return Value::Null;
+        };
+        let mut value = note_json(note);
+        let head = crate::text::head(&note.body, STATE_CHARS);
+        if let Value::Object(pairs) = &mut value {
+            pairs.push((
+                "body".to_string(),
+                Value::String(crate::text::one_line(&head.kept)),
+            ));
+            if head.left > 0 {
+                pairs.push(("truncated".to_string(), Value::Bool(true)));
+            }
+            if let Some(d) = self.state_behind {
+                pairs.push(("older_than_decision".to_string(), Value::str(&d.id)));
+            }
+        }
+        value
+    }
+}
+
+/// Group open questions (newest first) by likeness: each joins the first
+/// newer group whose newest question it looks like. Only the newest
+/// `MAX_COMPARED` are compared.
+fn fold(open: Vec<&Note>) -> Vec<Vec<&Note>> {
+    let mut groups: Vec<Vec<&Note>> = Vec::new();
+    let mut heads: Vec<Vec<String>> = Vec::new();
+    for (i, n) in open.into_iter().enumerate() {
+        if i >= MAX_COMPARED {
+            groups.push(vec![n]);
+            continue;
+        }
+        let words = similar::words(&n.summary);
+        match heads.iter().position(|h| similar::same_question(h, &words)) {
+            Some(g) => groups[g].push(n),
+            None => {
+                groups.push(vec![n]);
+                heads.push(words);
+            }
+        }
+    }
+    groups
+}
+
+/// Each open question (newest first) that a newer current decision looks
+/// like it answers, with the newest such decision. A decision that names
+/// the question's id (or its `libellus:` ref) in its body or evidence
+/// counts too.
+fn looks_answered<'a>(
+    notes: &'a [Note],
+    open: &[&'a Note],
+    decisions: &[&'a Note],
+) -> Vec<(&'a Note, &'a Note)> {
+    // Every note here is an element of `notes` (oldest first), so its place
+    // is its offset in the slice: newer is larger.
+    let base = notes.as_ptr() as usize;
+    let size = std::mem::size_of::<Note>().max(1);
+    let place = |n: &Note| (n as *const Note as usize - base) / size;
+    let decisions: Vec<(&Note, Vec<String>, usize)> = decisions
+        .iter()
+        .take(MAX_ANSWERS)
+        .map(|d| (*d, similar::words(&d.summary), place(d)))
+        .collect();
+    let mut out = Vec::new();
+    for q in open.iter().take(MAX_COMPARED) {
+        let words = similar::words(&q.summary);
+        let at = place(q);
+        let reference = note::note_ref(&q.agent, &q.id);
+        let hit = decisions.iter().find(|(d, dw, dat)| {
+            *dat > at
+                && (similar::answers(&words, dw)
+                    || similar::names_id(&d.body, &q.id)
+                    || d.body.contains(&reference)
+                    || d.evidence.contains(&reference))
+        });
+        if let Some((d, _, _)) = hit {
+            out.push((*q, *d));
+        }
+    }
+    out
+}
+
+/// The outcome the ready resolve call writes.
+fn answered_outcome(d: &Note) -> String {
+    let full = format!("Answered by decision {}", d.id);
+    if full.chars().count() <= note::MAX_SUMMARY {
+        full
+    } else {
+        "Answered by a newer decision".to_string()
+    }
+}
+
+/// The composed text: the body, then the `Next:` line kept apart so a cut
+/// never takes it.
+struct Composed {
+    text: String,
+    next: String,
+    truncated: bool,
+    board_value: Option<Value>,
+}
+
+impl Composed {
+    fn len(&self) -> usize {
+        self.text.len() + self.next.len()
+    }
+}
+
+fn compose(p: &Parts, max: usize, shrunk: bool) -> Composed {
+    let v = p.view;
+    let mut truncated = false;
+    let mut text = format!("# Libellus brief for {}\n\n## Current state\n", p.agent);
+    match v.state {
+        State::Shown(note) => {
+            text.push_str(&format!(
+                "- {}: {} ({})\n",
+                note.id,
+                note.summary,
+                v.age(note)
+            ));
+            if !note.body.trim().is_empty() {
+                let head = crate::text::head(&note.body, STATE_CHARS);
+                if !head.kept.is_empty() {
+                    text.push_str(&format!("  {}\n", crate::text::one_line(&head.kept)));
+                }
+                if head.left > 0 {
+                    text.push_str(&format!(
+                        "  {} more characters of this note: libellus_get --id {}\n",
+                        head.left, note.id
+                    ));
+                }
+            }
+            if let Some(d) = v.state_behind {
+                text.push_str(&format!(
+                    "  This state is older than the newest decision ({}, {}). Write a fresh one: libellus_note --kind context.\n",
+                    d.id,
+                    v.age(d)
+                ));
+            }
+        }
+        State::Dropped(note) => {
+            text.push_str(&format!(
+                "- none shown: the newest state note, {}, is {} old, over {}d (LIBELLUS_STATE_DAYS). Read it with libellus_get --id {}; write a fresh one with libellus_note --kind context.\n",
+                note.id,
+                v.age(note),
+                p.settings.state_days,
+                note.id
+            ));
+        }
+        State::None => {
+            text.push_str("- none. Write the latest state with libellus_note --kind context.\n");
+        }
+    }
+    text.push('\n');
+    let mut board_value = None;
+    let mut board_open_mine = 0;
+    match p.board {
+        Some(Ok((live, archived))) => {
+            let sec = crate::board_view::section(
+                live,
+                *archived,
+                p.agent,
+                max,
+                p.now,
+                p.settings.doing_days,
+            );
+            text.push_str(&sec.text);
+            text.push('\n');
+            truncated |= sec.truncated;
+            board_open_mine = sec.open_mine;
+            board_value = Some(sec.value);
+        }
+        Some(Err(e)) => text.push_str(&format!("## Board\n- cannot read the board: {e}\n\n")),
+        None => {}
+    }
+
+    let (groups, open_total) = v.open_page(max);
+    let covered: usize = groups.iter().map(Vec::len).sum();
+    if covered < open_total {
+        truncated = true;
+        text.push_str(&format!(
+            "## Open questions ({open_total}, showing {covered})\n"
+        ));
+    } else {
+        text.push_str(&format!("## Open questions ({open_total})\n"));
+    }
+    for group in groups {
+        let head = group[0];
+        let mut line = format!("- {}: {} ({})", head.id, head.summary, v.age(head));
+        if group.len() > 1 {
+            let ids: Vec<&str> = group[1..]
+                .iter()
+                .take(FOLD_IDS)
+                .map(|n| n.id.as_str())
+                .collect();
+            let more = group.len() - 1 - ids.len();
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            line.push_str(&format!(
+                " [+{} similar: {}{more}]",
+                group.len() - 1,
+                ids.join(", ")
+            ));
+        }
+        text.push_str(&line);
+        text.push('\n');
+    }
+    if covered < open_total {
+        text.push_str(&format!(
+            "Showing the newest {covered} of {open_total}. {} older questions omitted.\n",
+            open_total - covered
+        ));
+    }
+    let answered_cap = max.min(ANSWERED_LINES);
+    if answered_cap > 0 && !v.answered.is_empty() {
+        let total = v.answered.len();
+        text.push_str(&format!("\n## Looks answered ({total})\n"));
+        let shown: Vec<&(&Note, &Note)> = v.answered.iter().take(answered_cap).collect();
+        for (q, d) in &shown {
+            text.push_str(&format!(
+                "- {} ({}): decision {} ({}) {}\n",
+                q.id,
+                v.age(q),
+                d.id,
+                v.age(d),
+                d.summary
+            ));
+        }
+        let items: Vec<String> = shown
+            .iter()
+            .map(|(q, d)| {
+                Value::obj(vec![
+                    ("id", Value::str(&q.id)),
+                    ("outcome", Value::String(answered_outcome(d))),
+                ])
+                .to_json()
+            })
+            .collect();
+        text.push_str(&format!(
+            "If right, resolve: libellus_resolve items=[{}]\n",
+            items.join(",")
+        ));
+        if total > shown.len() {
+            text.push_str(&format!(
+                "Showing {} of {total}; the libellus_brief reply lists more in looks_answered.\n",
+                shown.len()
+            ));
+        }
+    }
+
+    let decisions = newest(&v.decisions, max);
+    text.push_str("\n## Recent decisions\n");
+    for note in &decisions {
+        text.push_str(&format!(
+            "- {}: {} ({})\n",
+            note.id,
+            note.summary,
+            v.age(note)
+        ));
+    }
+    if v.decisions.len() > decisions.len() {
+        truncated = true;
+        text.push_str(&format!(
+            "Showing the newest {} of {} current decisions.\n",
+            decisions.len(),
+            v.decisions.len()
+        ));
+    }
+    if !v.replaced.is_empty() {
+        let replaced = newest(&v.replaced, max);
+        text.push_str("\n## Replaced decisions\n");
+        for note in &replaced {
+            text.push_str(&format!(
+                "- {}: {} (replaced, {})\n",
+                note.id,
+                note.summary,
+                v.age(note)
+            ));
+        }
+        if v.replaced.len() > replaced.len() {
+            truncated = true;
+            text.push_str(&format!(
+                "Showing the newest {} of {} replaced decisions.\n",
+                replaced.len(),
+                v.replaced.len()
+            ));
+        }
+    }
+    let dead_ends = newest(&v.dead_ends, max);
+    text.push_str("\n## Dead ends\n");
+    for note in &dead_ends {
+        text.push_str(&format!(
+            "- {}: {} ({})\n",
+            note.id,
+            note.summary,
+            v.age(note)
+        ));
+    }
+    if v.dead_ends.len() > dead_ends.len() {
+        truncated = true;
+    }
+    let findings = newest(&v.findings, max);
+    if !findings.is_empty() {
+        text.push_str("\n## Recent findings\n");
+        for note in &findings {
+            text.push_str(&format!(
+                "- {}: {} ({})\n",
+                note.id,
+                note.summary,
+                v.age(note)
+            ));
+        }
+        if v.findings.len() > findings.len() {
+            truncated = true;
+            text.push_str(&format!(
+                "Showing the newest {} of {} findings.\n",
+                findings.len(),
+                v.findings.len()
+            ));
+        }
+    }
+    let entries = if p.entry_count == 1 {
+        "entry"
+    } else {
+        "entries"
+    };
+    text.push_str(&format!(
+        "\n## Costs\n- total: {} in, {} out tokens, {} micro-USD ({} ledger {entries})\n",
+        p.totals.tokens_in, p.totals.tokens_out, p.totals.cost_micro_usd, p.entry_count
+    ));
+    for (task, row) in p.tasks.iter().take(max) {
+        text.push_str(&format!(
+            "- {task}: {} in, {} out, {} micro-USD\n",
+            row.tokens_in, row.tokens_out, row.cost_micro_usd
+        ));
+    }
+    let shown_tasks = p.tasks.len().min(max);
+    if p.tasks.len() > shown_tasks {
+        truncated = true;
+        let rest = if p.ledger_on {
+            format!(" The rest are in {}.", crate::tool::seen("libellus_ledger"))
+        } else {
+            String::new()
+        };
+        text.push_str(&format!(
+            "Showing {shown_tasks} of {} tasks, newest spend first.{rest}\n",
+            p.tasks.len()
+        ));
+    }
+    for line in p.spend_watch {
+        text.push_str(&format!("\nSpend: {line}\n"));
+    }
+    if let Some(line) = drifted_line(&v.drifted()) {
+        text.push_str(&format!("\n{line}\n"));
+    }
+    for warning in p.warnings {
+        text.push_str(&format!("\nWarning: {warning}\n"));
+    }
+    if let Some(err) = p.ledger_error {
+        text.push_str(&format!("\nLedger: {err}\n"));
+    }
+    if shrunk {
+        text.push_str(&format!(
+            "\nBrief shortened to {max} items per section to fit {MAX_TEXT} bytes. The rest: libellus_ls, libellus_board.\n"
+        ));
+    }
+
+    let mut next_bits = Vec::new();
+    if board_open_mine > 0 {
+        next_bits.push("tick off a task with libellus_plan");
+    }
+    if open_total > 0 && max > 0 {
+        next_bits.push("resolve an open question with libellus_resolve");
+    }
+    let unshared = decisions
+        .iter()
+        .chain(dead_ends.iter())
+        .any(|n| n.promoted.is_none());
+    if unshared {
+        next_bits.push("share a note with libellus_promote");
+    }
+    let next = if next_bits.is_empty() {
+        String::new()
+    } else {
+        format!("\nNext: {}.\n", next_bits.join("; "))
+    };
+    Composed {
+        text,
+        next,
+        truncated,
+        board_value,
+    }
 }
 
 /// Most drifted ids named in the brief's one line.
@@ -366,17 +777,35 @@ fn cap_hint(mut err: String, agent: &str) -> String {
     err
 }
 
-fn newest(notes: &[Note], pred: impl Fn(&Note) -> bool, max: usize) -> (Vec<&Note>, usize) {
-    let all: Vec<&Note> = notes.iter().filter(|n| pred(n)).collect();
-    let total = all.len();
-    let start = total.saturating_sub(max);
-    let mut page: Vec<&Note> = all[start..].to_vec();
-    page.reverse();
-    (page, total)
+/// The first `max` of a newest-first list.
+fn newest<'a>(list: &[&'a Note], max: usize) -> Vec<&'a Note> {
+    list.iter().take(max).copied().collect()
 }
 
 fn notes_json(notes: &[&Note]) -> Value {
     Value::Array(notes.iter().copied().map(note_json).collect())
+}
+
+/// Open questions as listed: the newest of each group, with the ids of the
+/// questions folded into it under `similar`.
+fn groups_json(groups: &[Vec<&Note>]) -> Value {
+    Value::Array(
+        groups
+            .iter()
+            .map(|g| {
+                let mut v = note_json(g[0]);
+                if g.len() > 1 {
+                    if let Value::Object(pairs) = &mut v {
+                        pairs.push((
+                            "similar".to_string(),
+                            Value::Array(g[1..].iter().map(|n| Value::str(&n.id)).collect()),
+                        ));
+                    }
+                }
+                v
+            })
+            .collect(),
+    )
 }
 
 fn note_json(note: &Note) -> Value {
@@ -405,42 +834,300 @@ fn note_json(note: &Note) -> Value {
     Value::obj(pairs)
 }
 
-fn context_json(note: Option<&Note>) -> Value {
-    let Some(note) = note else {
-        return Value::Null;
-    };
-    let mut value = note_json(note);
-    let (body, cut) = clip_chars(&note.body, STATE_CHARS);
-    if let Value::Object(pairs) = &mut value {
-        pairs.push(("body".to_string(), Value::String(body)));
-        if cut {
-            pairs.push(("truncated".to_string(), Value::Bool(true)));
-        }
-    }
-    value
-}
-
-fn clip_chars(text: &str, max_chars: usize) -> (String, bool) {
-    let flat: String = text
-        .chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-        .collect();
-    let count = flat.chars().count();
-    if count > max_chars {
-        let clipped: String = flat.chars().take(max_chars).collect();
-        (format!("{clipped}..."), true)
-    } else {
-        (flat, false)
-    }
-}
-
-fn truncate_text(text: &mut String, max_bytes: usize) {
+/// Cut `text` to at most `max_bytes`, at the end of a whole line.
+fn cut_whole_lines(text: &mut String, max_bytes: usize) {
     if text.len() <= max_bytes {
         return;
     }
-    let mut end = max_bytes.min(text.len());
+    let mut end = max_bytes;
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    text.truncate(end);
+    let at = text[..end].rfind('\n').map_or(0, |i| i + 1);
+    text.truncate(at);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: &str = "2026-12-09T12:00:00Z";
+
+    fn now() -> i64 {
+        crate::fsx::epoch_of(NOW).unwrap()
+    }
+
+    fn n(seq: u64, id: &str, kind: &str, summary: &str, created: &str) -> Note {
+        Note {
+            id: id.into(),
+            kind: kind.into(),
+            status: if kind == "question" {
+                "open"
+            } else {
+                "resolved"
+            }
+            .into(),
+            summary: summary.into(),
+            agent: "main".into(),
+            created: created.into(),
+            evidence: Vec::new(),
+            tags: Vec::new(),
+            promoted: None,
+            seq: Some(seq),
+            superseded: false,
+            body: String::new(),
+            stamp: None,
+            drifted: false,
+            extra: Vec::new(),
+        }
+    }
+
+    fn text_of(notes: &[Note], settings: Settings, max: usize) -> String {
+        let view = View::new(notes, now(), settings);
+        let totals = Totals::default();
+        let parts = Parts {
+            agent: "main",
+            view: &view,
+            board: None,
+            totals: &totals,
+            tasks: &[],
+            entry_count: 0,
+            ledger_on: false,
+            ledger_error: None,
+            spend_watch: &[],
+            warnings: &[],
+            now: now(),
+            settings,
+        };
+        let c = compose(&parts, max, false);
+        format!("{}{}", c.text, c.next)
+    }
+
+    #[test]
+    fn every_line_has_an_age_and_old_state_is_flagged() {
+        let notes = vec![
+            n(
+                1,
+                "where",
+                "context",
+                "On the retry branch",
+                "2026-12-05T12:00:00Z",
+            ),
+            n(
+                2,
+                "q1",
+                "question",
+                "Does PUT retry?",
+                "2026-12-06T12:00:00Z",
+            ),
+            n(
+                3,
+                "dead",
+                "dead-end",
+                "Global middleware",
+                "2026-12-07T12:00:00Z",
+            ),
+            n(
+                4,
+                "f1",
+                "finding",
+                "POST is retried",
+                "2026-12-09T09:00:00Z",
+            ),
+            n(
+                5,
+                "use-queue",
+                "decision",
+                "Use a queue",
+                "2026-12-09T11:30:00Z",
+            ),
+        ];
+        let t = text_of(&notes, Settings::default(), 5);
+        assert!(t.contains("- where: On the retry branch (4d)\n"), "{t}");
+        assert!(
+            t.contains("This state is older than the newest decision (use-queue, 30m). Write a fresh one: libellus_note --kind context."),
+            "{t}"
+        );
+        assert!(t.contains("- q1: Does PUT retry? (3d)\n"), "{t}");
+        assert!(t.contains("- dead: Global middleware (2d)\n"), "{t}");
+        assert!(t.contains("- f1: POST is retried (3h)\n"), "{t}");
+        assert!(t.contains("- use-queue: Use a queue (30m)\n"), "{t}");
+        // A state as new as the newest decision says nothing more.
+        let fresh = vec![
+            n(
+                1,
+                "use-queue",
+                "decision",
+                "Use a queue",
+                "2026-12-09T09:00:00Z",
+            ),
+            n(
+                2,
+                "where",
+                "context",
+                "On the retry branch",
+                "2026-12-09T08:00:00Z",
+            ),
+        ];
+        let t = text_of(&fresh, Settings::default(), 5);
+        assert!(!t.contains("older than the newest decision"), "{t}");
+    }
+
+    #[test]
+    fn state_past_the_limit_is_left_out_with_one_line() {
+        let notes = vec![n(
+            1,
+            "where",
+            "context",
+            "On the retry branch",
+            "2026-11-29T12:00:00Z",
+        )];
+        let t = text_of(&notes, Settings::default(), 5);
+        assert!(!t.contains("On the retry branch"), "{t}");
+        assert!(
+            t.contains("- none shown: the newest state note, where, is 10d old, over 7d (LIBELLUS_STATE_DAYS). Read it with libellus_get --id where; write a fresh one with libellus_note --kind context.\n"),
+            "{t}"
+        );
+        let wide = Settings {
+            state_days: 14,
+            doing_days: 3,
+        };
+        let t = text_of(&notes, wide, 5);
+        assert!(t.contains("- where: On the retry branch (10d)"), "{t}");
+    }
+
+    #[test]
+    fn the_state_body_is_cut_at_a_sentence_with_the_call_for_the_rest() {
+        let mut state = n(1, "where", "context", "State", "2026-12-09T11:00:00Z");
+        let sentence = "This sentence is exactly fifty characters long ok. ";
+        state.body = sentence.repeat(12);
+        let t = text_of(&[state], Settings::default(), 5);
+        let line = t.lines().find(|l| l.starts_with("  This")).unwrap();
+        assert!(line.ends_with("long ok."), "{line}");
+        assert!(line.chars().count() <= STATE_CHARS + 2, "{line}");
+        assert!(
+            t.contains("  100 more characters of this note: libellus_get --id where\n")
+                || t.contains("more characters of this note: libellus_get --id where\n"),
+            "{t}"
+        );
+        assert!(!t.contains("..."), "{t}");
+    }
+
+    #[test]
+    fn near_duplicate_questions_fold_into_one_line() {
+        let notes = vec![
+            n(
+                1,
+                "vigil-a",
+                "question",
+                "Does Vigil need a review before the next release?",
+                "2026-12-05T12:00:00Z",
+            ),
+            n(
+                2,
+                "other",
+                "question",
+                "Should Probatio run on the engine crate?",
+                "2026-12-06T12:00:00Z",
+            ),
+            n(
+                3,
+                "vigil-b",
+                "question",
+                "The owner noted Vigil needs review; should it be done before release?",
+                "2026-12-08T12:00:00Z",
+            ),
+        ];
+        let t = text_of(&notes, Settings::default(), 5);
+        assert!(t.contains("## Open questions (3)\n"), "{t}");
+        assert!(
+            t.contains("- vigil-b: The owner noted Vigil needs review; should it be done before release? (1d) [+1 similar: vigil-a]\n"),
+            "{t}"
+        );
+        assert!(!t.contains("- vigil-a:"), "{t}");
+        assert!(
+            t.contains("- other: Should Probatio run on the engine crate? (3d)\n"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn a_question_a_newer_decision_answers_is_offered_not_resolved() {
+        let mut by_id = n(
+            4,
+            "rename",
+            "decision",
+            "Keep the 1.4.1 retry",
+            "2026-12-08T12:00:00Z",
+        );
+        by_id.body = "Settles q-retry: the retry stays.".into();
+        let notes = vec![
+            n(
+                1,
+                "q-vigil",
+                "question",
+                "Does Vigil need a review before the release?",
+                "2026-12-04T12:00:00Z",
+            ),
+            n(
+                2,
+                "q-retry",
+                "question",
+                "Is the rename loop worth keeping?",
+                "2026-12-04T12:00:00Z",
+            ),
+            n(
+                3,
+                "d-vigil",
+                "decision",
+                "Vigil gets a review before the 1.2 release",
+                "2026-12-08T12:00:00Z",
+            ),
+            by_id,
+            // A decision older than the question answers nothing.
+            n(
+                5,
+                "q-old",
+                "question",
+                "Use a durable queue for retries?",
+                "2026-12-08T13:00:00Z",
+            ),
+            n(
+                0,
+                "d-old",
+                "decision",
+                "Use a durable queue for retries",
+                "2026-12-01T12:00:00Z",
+            ),
+        ];
+        let mut sorted = notes.clone();
+        sorted.sort_by_key(|n| n.seq);
+        let t = text_of(&sorted, Settings::default(), 5);
+        assert!(t.contains("## Looks answered (2)\n"), "{t}");
+        assert!(
+            t.contains("- q-retry (5d): decision rename (1d) Keep the 1.4.1 retry\n"),
+            "{t}"
+        );
+        assert!(
+            t.contains("- q-vigil (5d): decision d-vigil (1d) Vigil gets a review before the 1.2 release\n"),
+            "{t}"
+        );
+        assert!(
+            t.contains(r#"If right, resolve: libellus_resolve items=[{"id":"q-retry","outcome":"Answered by decision rename"},{"id":"q-vigil","outcome":"Answered by decision d-vigil"}]"#),
+            "{t}"
+        );
+        assert!(!t.contains("- q-old ("), "{t}");
+        // Still open: the brief only suggests.
+        assert!(t.contains("## Open questions (3)"), "{t}");
+    }
+
+    #[test]
+    fn whole_lines_only() {
+        let mut s = String::from("one\ntwo\nthree\n");
+        cut_whole_lines(&mut s, 9);
+        assert_eq!(s, "one\ntwo\n");
+        let mut s = String::from("one\ntwo\n");
+        cut_whole_lines(&mut s, 2);
+        assert_eq!(s, "");
+    }
 }

@@ -131,21 +131,29 @@ The brief is plain text, short enough to paste straight back in:
 # Libellus brief for main
 
 ## Current state
-- retry-wrapper-...: Retry wrapper is in src/http.rs; GET is done, POST next
+- retry-wrapper-...: Retry wrapper is in src/http.rs; GET is done, POST next (2d)
+  This state is older than the newest decision (retry-only-idempotent-methods, 3h). Write a fresh one: libellus_note --kind context.
 
 ## Board
-- [~] relaunch > copy > about-page: About page
-- [ ] relaunch > build > retry-post: Retry POST requests
+- [~] relaunch > copy > about-page: About page (4d, stale)
+- [ ] relaunch > build > retry-post: Retry POST requests (1d)
+Stale: 1 doing task unchanged for 3d or more. Close each or set its status with libellus_plan.
 - board: 4 todo, 2 doing, 0 blocked, 3 done, 0 dropped, 1 archived projects
 
-## Open questions (1)
-- does-retry-apply-to-put: Does retry apply to PUT?
+## Open questions (3)
+- retry-put-too: Should the retry wrapper cover PUT requests? (5h) [+1 similar: does-retry-apply-to-put]
+- which-backoff: Which backoff for uploads? (1d)
+
+## Looks answered (1)
+- which-backoff (1d): decision backoff-for-uploads (3h) Exponential backoff for uploads, capped at 30 s
+If right, resolve: libellus_resolve items=[{"id":"which-backoff","outcome":"Answered by decision backoff-for-uploads"}]
 
 ## Recent decisions
-- retry-only-idempotent-methods: Retry only idempotent methods
+- retry-only-idempotent-methods: Retry only idempotent methods (3h)
+- backoff-for-uploads: Exponential backoff for uploads, capped at 30 s (3h)
 
 ## Dead ends
-- global-retry-middleware-...: Global retry middleware: breaks streaming uploads
+- global-retry-middleware-...: Global retry middleware: breaks streaming uploads (2d)
 
 ## Costs
 - total: 12000 in, 3000 out tokens, 45000 micro-USD (1 ledger entry)
@@ -155,7 +163,31 @@ Next: tick off a task with libellus_plan; resolve an open question with libellus
 ```
 
 Each section is capped (5 items by default, `--max_items` up to 50), newest
-first.
+first. Every line ends in its age: notes by when they were written, board
+tasks by their last change (`45m`, `5h`, `3d`). The brief never cuts a line:
+when it would pass 8 KiB it shows fewer items per section, and the state
+note's body is kept as whole lines and sentences, with the call that returns
+the rest.
+
+The brief points at stale state instead of repeating it:
+
+- A state note older than the newest decision by a day or more says so, with
+  the call that writes a fresh one. A state note older than
+  `LIBELLUS_STATE_DAYS` (7) is left out, with one line naming it and how to
+  read it.
+- A `doing` task unchanged for `LIBELLUS_DOING_DAYS` (3) is marked `stale`.
+- Open questions that look alike fold into one line (`[+1 similar: id]`).
+  Writing a new open question that looks like one already open names it in
+  the reply (`similar`), so you can resolve one. Nothing is merged or
+  dropped.
+- An open question that a newer decision looks like it answers (the same
+  words, or the decision names the question's id) is listed under "Looks
+  answered" (at most three lines) with the ready `libellus_resolve` call. It
+  is a suggestion: nothing is resolved until you call it.
+
+Likeness is word overlap after dropping common words, with no model: the
+same words with one or two swapped (`dropped` against `done`), or a
+different number (`step 3` against `step 4`), do not match.
 
 ### Notes
 
@@ -298,9 +330,9 @@ project.
 
 | Tool | Group | Does |
 |---|---|---|
-| `libellus_note` | core | Write a note, or up to 50 in one call (`notes`). Never overwrites an existing one. |
+| `libellus_note` | core | Write a note, or up to 50 in one call (`notes`); a bad item is refused alone. Never overwrites an existing one. Names open questions that look like a new one (`similar`). |
 | `libellus_get` | core | Read one note, including its body, its `stamp`, and `drifted` when it was edited outside Libellus. |
-| `libellus_resolve` | core | Mark a note resolved with a one-line outcome, or up to 50 (`items`). `supersede` marks it replaced. |
+| `libellus_resolve` | core | Mark a note resolved with a one-line outcome, or up to 50 (`items`); a bad item is refused alone. `supersede` marks it replaced. |
 | `libellus_ls` | core | List your notes. Page with `before_id`: pass back `next_before_id`. |
 | `libellus_brief` | core | The compaction brief, with your open board tasks. Still returns the notes if the ledger or board cannot be read. |
 | `libellus_doctor` | core | Diagnose the setup and read every note, ledger and board file for damage; each failing check says how to fix it. `fix` clears old temp files and 1.3 lock files. |
@@ -310,8 +342,14 @@ project.
 | `libellus_plan` | board | Change the board: up to 100 add, set and remove ops, or an outline, in one call. All or nothing. |
 | `libellus_board` | board | The board as a checkbox tree, with counts. Filter by owner or project. |
 
-A batch is checked whole before anything is written: one bad item writes
-nothing, and the error names every bad item. On the command line a batch is
+A note or resolve batch checks each item before anything is written. A bad
+item (a summary over 200 characters, a taken id) is refused alone; the rest
+are written. The reply then opens with `partial` and lists each refused item
+under `refused` with its `index`, the `start` of its text, the `reason` and
+the `limit` it broke, so only those are sent again. When every item is bad,
+nothing is written and the call fails naming each. A `libellus_plan` batch
+stays all or nothing, because its ops build on each other (a child under a
+parent added in the same call). On the command line a batch is
 `--notes '<json>'` or `--notes-file PATH` (likewise `--items`, `--ops`,
 `--outline`).
 
@@ -393,8 +431,10 @@ is covered by tests in `tests/`:
   two notes never share a number and a resolve is never lost. Locks on a
   network file system (NFS, SMB) may not be shared between machines;
   `doctor` warns when the store is on one.
-- **All or nothing.** A batch of notes, resolves or board ops is checked
-  whole first; one bad item writes nothing.
+- **No half-read batches.** A batch of notes or resolves writes the good
+  items and names every refused one; a reply with refusals opens with
+  `partial`. A batch of board ops is checked whole first; one bad op writes
+  nothing.
 - **The page cannot be abused.** Every title, outcome and summary on the
   board page is escaped, and the page loads nothing from anywhere.
 - **No repeats.** A second resolve is an error unless it marks the note
@@ -456,6 +496,13 @@ there is something to say. Settings: `LIBELLUS_CONTEXT_WARN` (350000) and
 `tokens_in + tokens_out + cache_write`; reading the cache again is left out.
 
 ## Upgrading
+
+The next release reads a 1.7 store unchanged and writes no new frontmatter
+key, so 1.7 keeps reading what it writes. Two replies change: a note or
+resolve batch with a bad item now writes the good items (the reply opens
+with `partial` and lists `refused`; the CLI exits 0), where 1.7 wrote
+nothing and failed. A script that took exit 0 to mean "all written" should
+read `refused`.
 
 1.7.0 reads a 1.6 store unchanged. From 1.7.0 on, a note or board task with
 a frontmatter key this version does not know is kept, not refused, so a

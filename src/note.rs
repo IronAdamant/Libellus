@@ -186,14 +186,15 @@ fn validate_line(label: &str, s: &str, suggest_body: bool) -> Result<(), String>
     if s.chars().any(|c| c.is_control()) {
         return Err(format!("{label} contains a control character"));
     }
-    if s.chars().count() > MAX_SUMMARY {
+    let count = s.chars().count();
+    if count > MAX_SUMMARY {
         let extra = if suggest_body {
             "; put the detail in the body"
         } else {
             ""
         };
         return Err(format!(
-            "{label} is longer than {MAX_SUMMARY} characters{extra}"
+            "{label} is longer than {MAX_SUMMARY} characters ({count}){extra}"
         ));
     }
     if s != s.trim() {

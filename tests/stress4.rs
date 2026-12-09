@@ -194,15 +194,15 @@ fn a_decision_can_be_marked_replaced_and_the_brief_says_so() {
     assert!(!recent.contains("use-pg15"), "{recent}");
     let replaced = section(&text, "## Replaced decisions");
     assert!(
-        replaced.contains("q-x: Use queue X (replaced)"),
+        replaced.contains("q-x: Use queue X (replaced, "),
         "{replaced}"
     );
     assert!(
-        replaced.contains("use-pg15: Use Postgres 15 (replaced)"),
+        replaced.contains("use-pg15: Use Postgres 15 (replaced, "),
         "{replaced}"
     );
     assert!(
-        replaced.contains("use-pg16: Use Postgres 16 (replaced)"),
+        replaced.contains("use-pg16: Use Postgres 16 (replaced, "),
         "{replaced}"
     );
 }
@@ -308,7 +308,19 @@ fn brief_text_stays_inside_its_byte_budget() {
     }
     let text = must(&dir, &["brief", "--agent", "main", "--max_items", "50"]);
     assert!(text.len() <= 8192, "brief is {} bytes\n{text}", text.len());
-    assert!(text.contains("Brief truncated at 8192 bytes"), "{text}");
+    // Fewer items, never a cut line: every question line ends in its age.
+    assert!(
+        text.contains("Brief shortened to") && text.contains("items per section to fit 8192 bytes"),
+        "{text}"
+    );
+    let shown: Vec<&str> = text.lines().filter(|l| l.starts_with("- q")).collect();
+    assert!(!shown.is_empty() && shown.len() < 50, "{text}");
+    for line in shown {
+        assert!(
+            line.ends_with("m)") || line.ends_with("h)"),
+            "cut line: {line}"
+        );
+    }
 }
 
 #[test]

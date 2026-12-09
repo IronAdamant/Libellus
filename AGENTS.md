@@ -31,7 +31,9 @@ same program). Read `SPEC.md` for the format and `README.md` for what is built.
   deliberate shared part: the agents' own working task list. Board writes
   take the one board lock (`locks/board.lock`) from read to last write.
 - Anything that writes takes a batch, so an agent spends one call, not one
-  per item.
+  per item. Note and resolve batches (`Kind::Batch`) refuse a bad item alone
+  and write the rest, with `partial` first in the reply; plan ops
+  (`Kind::Objects`) stay all or nothing because they depend on each other.
 - Out of scope, because other tools own it: code memory (Stele-Context), per-file
   change notes (Wikifier), plans of code changes in dependency order and their
   verification (Trammel; the Libellus board is the agents' own working task
@@ -69,9 +71,14 @@ cargo build --release --locked
   `libellus_board` and the brief's Board section. `src/html.rs` `board.html`.
 - `src/ledger_feed.rs` `spend --stdin`. `src/meter.rs` meter readings, the
   projection, context sizes and the brief's `Spend:` lines. `src/ready.rs`
-  `libellus ready`. Settings: `LIBELLUS_CONTEXT_WARN`, `LIBELLUS_PAUSE_AT`.
+  `libellus ready`. Settings: `LIBELLUS_CONTEXT_WARN`, `LIBELLUS_PAUSE_AT`,
+  and for the brief `LIBELLUS_STATE_DAYS`, `LIBELLUS_DOING_DAYS` (`src/age.rs`).
   The first write creates the store (`Store::open_or_create`); reads use
   `Store::find` and answer plainly when it is `None`.
+- `src/similar.rs` word-overlap likeness: near-duplicate open questions and
+  "looks answered". `src/text.rs` shortening text: whole lines, then whole
+  sentences, never inside a word; every cut names the call for the rest.
+  A value echoed back in an error is clipped at a word (`text::clip`).
 - `src/doctor.rs` `libellus doctor`.
 - `src/store.rs` store lookup and `Store::lock`.
 - `src/promote.rs` the Relatum promote step. `src/hook.rs` the hook snippet and
@@ -98,7 +105,8 @@ cargo build --release --locked
   `tests/hook.rs`, `tests/agent_ux.rs`, `tests/review4.rs`, `tests/review5.rs`,
   `tests/v130.rs` (batches, the board, the page, doctor, hooks), `tests/stamps.rs`
   (note stamps, drift, promote's source), `tests/compat.rs` (unknown keys
-  kept), `tests/oslock.rs`
+  kept), `tests/field_1209.rs` (ages, stale state, similar questions, looks
+  answered, partial batches, no cut lines), `tests/oslock.rs`
   (locks across processes, a killed holder, many writers, 1.3 leftovers): the failure
   modes the design avoids. `tests/surface.rs` holds `tools/list` to 9,300
   bytes and the instructions under 600: keep tool and parameter descriptions

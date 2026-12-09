@@ -109,9 +109,31 @@ pub struct Section {
 }
 
 /// Open tasks owned by `agent` that have no open children, doing first, then
-/// blocked, then todo, each with its path from the project, capped at `max`. One counts line for the
-/// whole board follows.
-pub fn section(live: &Board, archived: usize, agent: &str, max: usize) -> Section {
+/// blocked, then todo, each with its path from the project and the age of
+/// its last change, capped at `max`. A `doing` task unchanged for
+/// `doing_days` or more is marked stale. One counts line for the whole board
+/// follows.
+pub fn section(
+    live: &Board,
+    archived: usize,
+    agent: &str,
+    max: usize,
+    now: i64,
+    doing_days: u64,
+) -> Section {
+    let stale = |t: &board::Task| {
+        t.status == "doing"
+            && crate::age::secs_since(&t.updated, now)
+                .is_some_and(|s| s >= doing_days as i64 * crate::age::DAY)
+    };
+    let when = |t: &board::Task| {
+        let age = crate::age::of(&t.updated, now);
+        if stale(t) {
+            format!(" ({age}, stale)")
+        } else {
+            format!(" ({age})")
+        }
+    };
     let rank = |s: &str| match s {
         "doing" => 0,
         "blocked" => 1,
@@ -144,18 +166,25 @@ pub fn section(live: &Board, archived: usize, agent: &str, max: usize) -> Sectio
             .map(|w| format!(" (waits on {w})"))
             .unwrap_or_default();
         text.push_str(&format!(
-            "- {} {}: {}{waits}\n",
+            "- {} {}: {}{waits}{}\n",
             board::mark(&t.status),
             path,
-            t.title
+            t.title,
+            when(t)
         ));
-        rows.push(Value::obj(vec![
+        let mut row = vec![
             ("id", Value::str(&t.id)),
             ("title", Value::str(&t.title)),
             ("status", Value::str(&t.status)),
             ("path", Value::String(path)),
-        ]));
+            ("updated", Value::str(&t.updated)),
+        ];
+        if stale(t) {
+            row.push(("stale", Value::Bool(true)));
+        }
+        rows.push(Value::obj(row));
     }
+    let stale_mine = mine.iter().filter(|(_, _, t)| stale(t)).count();
     if total == 0 {
         if live.tasks.is_empty() {
             text.push_str("- none. Plan shared work with libellus_plan.\n");
@@ -166,6 +195,12 @@ pub fn section(live: &Board, archived: usize, agent: &str, max: usize) -> Sectio
         text.push_str(&format!(
             "Showing {} of your {total} open tasks. The rest are in libellus_board.\n",
             max.min(total)
+        ));
+    }
+    if stale_mine > 0 {
+        let tasks = if stale_mine == 1 { "task" } else { "tasks" };
+        text.push_str(&format!(
+            "Stale: {stale_mine} doing {tasks} unchanged for {doing_days}d or more. Close each or set its status with libellus_plan.\n"
         ));
     }
     let c = live.counts();
@@ -191,8 +226,11 @@ pub fn section(live: &Board, archived: usize, agent: &str, max: usize) -> Sectio
     for t in blocked.iter().take(max) {
         let waits = t.waits_on.as_deref().unwrap_or("not said");
         text.push_str(&format!(
-            "- blocked {} @{}: {} (waits on {waits})\n",
-            t.id, t.owner, t.title
+            "- blocked {} @{}: {} (waits on {waits}) ({})\n",
+            t.id,
+            t.owner,
+            t.title,
+            crate::age::of(&t.updated, now)
         ));
         blocked_rows.push(Value::obj(vec![
             ("id", Value::str(&t.id)),
@@ -213,6 +251,7 @@ pub fn section(live: &Board, archived: usize, agent: &str, max: usize) -> Sectio
     let value = Value::obj(vec![
         ("tasks", Value::Array(rows)),
         ("open_mine", Value::uint(total as u64)),
+        ("stale_mine", Value::uint(stale_mine as u64)),
         ("blocked_others", Value::Array(blocked_rows)),
         ("counts", c.to_value()),
         ("archived_projects", Value::uint(archived as u64)),

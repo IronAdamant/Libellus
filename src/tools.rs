@@ -63,12 +63,12 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "libellus_note",
         group: "core",
-        description: "Write private notes as you work: decisions, dead ends, findings, open questions. Pass notes to write several in one call; one bad note writes nothing. A taken id fails. Replies carry ref and stamp.",
+        description: "Write private notes as you work: decisions, dead ends, findings, open questions. Pass notes to write several in one call; a bad note is refused alone (refused). Taken ids fail. Replies carry ref, stamp, similar.",
         params: &[
             AGENT,
             opt(
                 "notes",
-                Kind::Objects(NOTE_FIELDS, crate::note_cmd::MAX_BATCH),
+                Kind::Batch(NOTE_FIELDS, crate::note_cmd::MAX_BATCH),
                 "Batch, instead of the single-note fields below.",
             ),
             one_of("kind", false, "Required without notes.", note::KINDS),
@@ -104,12 +104,12 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "libellus_resolve",
         group: "core",
-        description: "Close notes: mark resolved, append a one-line outcome. Pass items to close several in one call; one bad item writes nothing. A resolved note changes only with supersede or an outcome starting SUPERSEDED: or REVERSED:.",
+        description: "Close notes: mark resolved, append a one-line outcome. Pass items to close several in one call; a bad item is refused alone (refused). A resolved note changes only with supersede or an outcome starting SUPERSEDED: or REVERSED:.",
         params: &[
             AGENT,
             opt(
                 "items",
-                Kind::Objects(RESOLVE_FIELDS, crate::note_cmd::MAX_BATCH),
+                Kind::Batch(RESOLVE_FIELDS, crate::note_cmd::MAX_BATCH),
                 "Batch, instead of id and outcome.",
             ),
             opt("id", Kind::Str, "Required without items."),
@@ -133,7 +133,7 @@ pub static TOOLS: &[Tool] = &[
             opt("limit", Kind::UInt, "Default 50."),
             opt("offset", Kind::UInt, "Skip this many newest. Prefer before_id."),
             opt("before_id", Kind::Str, "Next page: next_before_id from the last one."),
-            opt("bodies", Kind::Bool, "Include bodies, cut at 4000 characters."),
+            opt("bodies", Kind::Bool, "Bodies too, up to 4000 characters."),
         ],
         run: note_ls,
     },
@@ -235,7 +235,7 @@ pub static TOOLS: &[Tool] = &[
 // Batch item fields carry no docs: the single form and the parent's
 // description already say what each field is.
 
-const NOTE_FIELDS: &[Param] = &[
+pub(crate) const NOTE_FIELDS: &[Param] = &[
     one_of("kind", true, "", note::KINDS),
     req("summary", Kind::Str, ""),
     opt("body", Kind::Str, ""),
@@ -245,7 +245,7 @@ const NOTE_FIELDS: &[Param] = &[
     opt("tags", Kind::StrList, ""),
 ];
 
-const RESOLVE_FIELDS: &[Param] = &[
+pub(crate) const RESOLVE_FIELDS: &[Param] = &[
     req("id", Kind::Str, ""),
     req("outcome", Kind::Str, ""),
     opt("supersede", Kind::Bool, ""),
@@ -336,6 +336,10 @@ fn push_stamp(p: &mut Vec<(&'static str, Value)>, n: &Note) {
     }
 }
 
+/// Most characters of a body `libellus_ls` returns, as whole lines and
+/// sentences; `libellus_get` returns the whole body.
+const LS_BODY_CHARS: usize = 4000;
+
 fn note_value(n: &Note, body: bool) -> Value {
     let mut p = vec![
         ("id", Value::str(&n.id)),
@@ -361,14 +365,19 @@ fn note_value(n: &Note, body: bool) -> Value {
     }
     push_stamp(&mut p, n);
     if body {
-        let (text, cut) = if n.body.chars().count() > 4000 {
-            (n.body.chars().take(4000).collect(), true)
-        } else {
-            (n.body.clone(), false)
-        };
-        p.push(("body", Value::String(text)));
-        if cut {
+        if n.body.chars().count() > LS_BODY_CHARS {
+            let head = crate::text::head(&n.body, LS_BODY_CHARS);
+            p.push(("body", Value::String(head.kept)));
             p.push(("truncated", Value::Bool(true)));
+            p.push((
+                "rest",
+                Value::String(crate::tool::localize(&format!(
+                    "{} more characters: libellus_get --id {}",
+                    head.left, n.id
+                ))),
+            ));
+        } else {
+            p.push(("body", Value::str(&n.body)));
         }
     }
     Value::obj(p)

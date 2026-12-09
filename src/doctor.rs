@@ -117,7 +117,7 @@ pub fn run(a: &Args) -> Result<Value, String> {
                 "stray_files",
                 format!(
                     "temp files over an hour old or lock files from Libellus 1.3: {}",
-                    clip_list(&leftovers)
+                    first_ten(&leftovers)
                 ),
                 "run libellus doctor --fix (or libellus check), which removes only those files; the lock files in locks/ stay".into(),
             )
@@ -131,11 +131,11 @@ pub fn run(a: &Args) -> Result<Value, String> {
                     notes.push(format!(
                         "{} note(s) changed outside Libellus since their stamp (drifted): {}",
                         scan.drifted.len(),
-                        clip_list(&scan.drifted)
+                        first_ten(&scan.drifted)
                     ));
                 }
                 if !scan.warnings.is_empty() {
-                    notes.push(clip_list(&scan.warnings));
+                    notes.push(first_ten(&scan.warnings));
                 }
                 if problems.is_empty() && !notes.is_empty() {
                     Check {
@@ -161,7 +161,7 @@ pub fn run(a: &Args) -> Result<Value, String> {
                 } else {
                     fail(
                         "store_files",
-                        clip_list(&problems),
+                        first_ten(&problems),
                         "each problem names its file. Fix or remove that file by hand; Libellus never resets a damaged file. Then run libellus check".into(),
                     )
                 }
@@ -216,8 +216,9 @@ pub fn run(a: &Args) -> Result<Value, String> {
     ]))
 }
 
-fn clip_list(items: &[String]) -> String {
-    let mut shown: Vec<String> = items.iter().take(10).map(|s| fsx::clip(s, 300)).collect();
+/// At most ten items, each whole, then how many more there are.
+fn first_ten(items: &[String]) -> String {
+    let mut shown: Vec<String> = items.iter().take(10).cloned().collect();
     if items.len() > 10 {
         shown.push(format!("and {} more", items.len() - 10));
     }
@@ -366,5 +367,20 @@ mod tests {
         let long = format!("C:\\{}\\.libellus", "x".repeat(170));
         let c = super::path_length(&long);
         assert!(!c.ok && c.fix.unwrap().contains("shorter"));
+    }
+
+    #[test]
+    fn each_listed_problem_is_whole() {
+        let long = format!(
+            "corrupt note a ({}): bad frontmatter line",
+            "d/".repeat(200)
+        );
+        let shown = super::first_ten(std::slice::from_ref(&long));
+        assert_eq!(shown, long);
+        let many: Vec<String> = (0..12).map(|i| format!("p{i}")).collect();
+        assert_eq!(
+            super::first_ten(&many),
+            "p0; p1; p2; p3; p4; p5; p6; p7; p8; p9; and 2 more"
+        );
     }
 }
