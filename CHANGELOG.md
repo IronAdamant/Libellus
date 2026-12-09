@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.8.0 (2026-12-10)
 
 From a field report of a live multi-agent project (2026-12-09): stale state
 at the top of every session is worse than none, two open questions were the
@@ -60,6 +60,12 @@ whole, and lines were cut in the middle of a word.
 
 Compatibility: no new frontmatter key is written, so a 1.7 store reads
 unchanged both ways. `tools/list` stays under its 9,300-byte budget.
+
+Upgrading: stores written by 1.7 read unchanged. A note or resolve batch with
+a bad item now writes the good items, exits 0 and lists the rest under
+`refused` (the reply opens with `partial`); 1.7 refused the whole batch. A
+script that took exit 0 to mean "all written" should read `refused`.
+Mem-Harness 0.11.0 reads `refused`.
 
 ## 1.7.0 (2026-12-06)
 
