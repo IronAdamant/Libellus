@@ -12,6 +12,14 @@
 //! A new open question is compared with the agent's open questions; the
 //! reply names any that look the same (`similar`), so the writer can
 //! resolve one. Nothing is dropped or merged on write.
+//!
+//! A summary over 200 characters is not a refusal: it is cut at the end of
+//! a word, the whole text becomes the body's first paragraph, and the reply
+//! warns. A note can name the notes it `supersedes`; they are retired in the
+//! same call (marked replaced, out of the brief, still readable by id). A
+//! `context` note is the agent's one state slot: writing one retires every
+//! older state note of that agent in the same call. A batch with two or more
+//! `context` items writes them as plain context notes, as 1.8 did, and warns.
 
 use crate::fsx;
 use crate::json::Value;
@@ -34,6 +42,23 @@ struct NewNote {
     body: String,
     evidence: Vec<String>,
     tags: Vec<String>,
+    lane: Option<String>,
+    /// Notes this one replaces, retired after it is written.
+    supersedes: Vec<String>,
+    /// Characters of the summary as sent, when it was cut to fit.
+    cut_from: Option<usize>,
+}
+
+impl NewNote {
+    /// The warning for a summary cut to fit.
+    fn cut_warning(&self) -> Option<String> {
+        self.cut_from.map(|n| {
+            format!(
+                "summary was {n} characters, over {}: cut at a word end; the whole text opens the body",
+                note::MAX_SUMMARY
+            )
+        })
+    }
 }
 
 /// A batch item refused before anything was written.
@@ -107,7 +132,15 @@ fn partial_line(verb: &str, done: usize, total: usize, what: &str, refused: usiz
 }
 
 const SINGLE: &[&str] = &[
-    "kind", "summary", "body", "id", "status", "evidence", "tags",
+    "kind",
+    "summary",
+    "body",
+    "id",
+    "status",
+    "evidence",
+    "tags",
+    "lane",
+    "supersedes",
 ];
 
 pub fn add(a: &Args) -> Result<Value, String> {
@@ -134,11 +167,20 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
             a.str("id"),
             a.list("evidence").iter().map(|s| s.to_string()).collect(),
             a.list("tags").iter().map(|s| s.to_string()).collect(),
+            a.str("lane"),
+            a.list("supersedes").iter().map(|s| s.to_string()).collect(),
         )?;
+        check_supersedes(store, agent, &new)?;
         let mut likeness = Likeness::new(store, agent, std::slice::from_ref(&new));
         let seq = crate::seq::alloc_seqs(store, agent, 1)?;
-        let (id, status, stamp) = write_new(&notes_dir, agent, &new, seq)?;
+        let (id, status, stamp) = write_new(&notes_dir, agent, &new, seq, &fsx::now_iso())?;
         likeness.check(&id, &new);
+        let mut after = After::default();
+        after.warnings.extend(new.cut_warning());
+        after.retire_named(store, agent, &id, &new, "");
+        if new.kind == "context" {
+            after.retire_states(store, agent, &id);
+        }
         let mut pairs = vec![
             ("ref".to_string(), Value::String(note::note_ref(agent, &id))),
             ("id".to_string(), Value::String(id)),
@@ -146,7 +188,8 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
             ("status".to_string(), Value::String(status)),
             ("stamp".to_string(), Value::String(stamp)),
         ];
-        likeness.add_to(&mut pairs);
+        likeness.add_to(&mut pairs, &mut after.warnings);
+        after.add_to(&mut pairs);
         return Ok(Value::Object(pairs));
     };
     if let Some(extra) = SINGLE.iter().find(|k| a.has(k)) {
@@ -171,9 +214,12 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
                     field_str(item, "id"),
                     field_list(item, "evidence").unwrap_or_default(),
                     field_list(item, "tags").unwrap_or_default(),
+                    field_str(item, "lane"),
+                    field_list(item, "supersedes").unwrap_or_default(),
                 )
             })
             .and_then(|n| {
+                check_supersedes(store, agent, &n)?;
                 if let Some(id) = &n.id {
                     if batch.iter().any(|o| o.id.as_deref() == Some(id)) {
                         return Err(format!("id \"{id}\" appears twice in this batch"));
@@ -207,10 +253,27 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
     let first = crate::seq::alloc_seqs(store, agent, batch.len() as u64)?;
     let mut written = Vec::new();
     let mut rows = Vec::new();
+    let mut after = After::default();
+    let mut state: Option<String> = None;
+    // One stamp for the whole batch: its items are one moment, so the brief
+    // never counts them as later than the batch's own state.
+    let at_batch = fsx::now_iso();
+    // A state is one thing: only a batch with exactly one context item
+    // writes a state. Several are plain context notes, as in 1.8 (an older
+    // caller saving lines as context must not retire the real state).
+    let states = batch.iter().filter(|n| n.kind == "context").count();
     for (i, new) in batch.iter().enumerate() {
-        match write_new(&notes_dir, agent, new, first + i as u64) {
+        match write_new(&notes_dir, agent, new, first + i as u64, &at_batch) {
             Ok((id, _, stamp)) => {
                 likeness.check(&id, new);
+                let label = format!("notes[{}]: ", at[i]);
+                if let Some(w) = new.cut_warning() {
+                    after.warnings.push(format!("{label}{w}"));
+                }
+                after.retire_named(store, agent, &id, new, &label);
+                if new.kind == "context" && states == 1 {
+                    state = Some(id.clone());
+                }
                 rows.push(Value::obj(vec![
                     ("id", Value::str(&id)),
                     ("ref", Value::String(note::note_ref(agent, &id))),
@@ -253,8 +316,120 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
             Value::Array(refused.iter().map(Refused::to_value).collect()),
         ));
     }
-    likeness.add_to(&mut pairs);
+    if let Some(id) = state {
+        after.retire_states(store, agent, &id);
+    }
+    if states > 1 {
+        after.warnings.push(format!(
+            "{states} context notes in one batch: none took the state slot and nothing was retired. To write your state, send one context note (alone, or as the only context item of a batch)."
+        ));
+    }
+    likeness.add_to(&mut pairs, &mut after.warnings);
+    after.add_to(&mut pairs);
     Ok(Value::Object(pairs))
+}
+
+/// Every id a new note `supersedes` must be one of the agent's notes.
+fn check_supersedes(store: &Store, agent: &str, n: &NewNote) -> Result<(), String> {
+    for id in &n.supersedes {
+        if !note::valid_note_id(id) {
+            return Err(format!(
+                "supersedes: invalid id \"{}\"",
+                crate::text::clip(id, 60)
+            ));
+        }
+        if n.id.as_deref() == Some(id.as_str()) {
+            return Err(format!("supersedes names the note itself (\"{id}\")"));
+        }
+        note::load_one(store, agent, id).map_err(|e| format!("supersedes: {e}"))?;
+    }
+    Ok(())
+}
+
+/// What a note call did after writing: the notes it retired and its
+/// warnings.
+#[derive(Default)]
+struct After {
+    retired: Vec<String>,
+    warnings: Vec<String>,
+}
+
+impl After {
+    /// Retire the notes `new` (written as `by`) names in `supersedes`.
+    fn retire_named(&mut self, store: &Store, agent: &str, by: &str, new: &NewNote, label: &str) {
+        for id in &new.supersedes {
+            match retire(store, agent, id, by) {
+                Ok(true) => self.retired.push(id.clone()),
+                Ok(false) => {}
+                Err(e) => self
+                    .warnings
+                    .push(format!("{label}wrote {by} but did not retire {id}: {e}")),
+            }
+        }
+    }
+
+    /// The state slot: retire every older state (`context`) note of the
+    /// agent that is still current, now that `by` holds the slot.
+    fn retire_states(&mut self, store: &Store, agent: &str, by: &str) {
+        let loaded = match note::load_all(store, agent) {
+            Ok(l) => l,
+            Err(e) => {
+                self.warnings
+                    .push(format!("older state notes not retired: {e}"));
+                return;
+            }
+        };
+        let Some(at) = loaded.notes.iter().position(|n| n.id == by) else {
+            return;
+        };
+        let older: Vec<String> = loaded.notes[..at]
+            .iter()
+            .filter(|n| n.kind == "context" && !n.superseded)
+            .map(|n| n.id.clone())
+            .collect();
+        for id in older {
+            match retire(store, agent, &id, by) {
+                Ok(true) => self.retired.push(id),
+                Ok(false) => {}
+                Err(e) => self
+                    .warnings
+                    .push(format!("older state {id} not retired: {e}")),
+            }
+        }
+    }
+
+    fn add_to(self, pairs: &mut Vec<(String, Value)>) {
+        if !self.retired.is_empty() {
+            pairs.push((
+                "retired".to_string(),
+                Value::Array(self.retired.into_iter().map(Value::String).collect()),
+            ));
+        }
+        if !self.warnings.is_empty() {
+            pairs.push((
+                "warnings".to_string(),
+                Value::Array(self.warnings.into_iter().map(Value::String).collect()),
+            ));
+        }
+    }
+}
+
+/// Retire one note: resolved, marked replaced, with the outcome
+/// `SUPERSEDED: by <by>`. False when it was already replaced.
+fn retire(store: &Store, agent: &str, id: &str, by: &str) -> Result<bool, String> {
+    let path = note::note_path(store, agent, id)?;
+    let _lock = store.lock(Locked::Notes(agent))?;
+    let mut n = note::load_one(store, agent, id)?;
+    if n.superseded {
+        return Ok(false);
+    }
+    n.status = "resolved".to_string();
+    n.superseded = true;
+    n.body = note::append_outcome(&n.body, &format!("SUPERSEDED: by {by}"));
+    let text = n.seal();
+    fsx::write_atomic(&path, text.as_bytes(), true)
+        .map_err(|e| format!("note \"{id}\" not updated: {e}"))?;
+    Ok(true)
 }
 
 /// The summary of a raw batch item, when it is a string.
@@ -324,7 +499,7 @@ impl Likeness {
             .insert(0, (id.to_string(), new.summary.clone(), words));
     }
 
-    fn add_to(self, pairs: &mut Vec<(String, Value)>) {
+    fn add_to(self, pairs: &mut Vec<(String, Value)>, warnings: &mut Vec<String>) {
         if !self.hints.is_empty() {
             pairs.push((
                 "similar".to_string(),
@@ -338,9 +513,7 @@ impl Likeness {
                 )),
             ));
         }
-        if let Some(e) = self.error {
-            pairs.push(("warnings".to_string(), Value::Array(vec![Value::String(e)])));
-        }
+        warnings.extend(self.error);
     }
 }
 
@@ -400,6 +573,8 @@ fn check_new(
     id: Option<&str>,
     evidence: Vec<String>,
     tags: Vec<String>,
+    lane: Option<&str>,
+    supersedes: Vec<String>,
 ) -> Result<NewNote, String> {
     if !note::KINDS.contains(&kind) {
         return Err(format!("kind must be one of: {}", note::KINDS.join(", ")));
@@ -412,7 +587,15 @@ fn check_new(
             ));
         }
     }
-    note::validate_summary(summary)?;
+    note::validate_summary_shape(summary)?;
+    if let Some(l) = lane {
+        if !fsx::valid_slug(l) {
+            return Err(format!(
+                "bad lane \"{}\": use a slug",
+                crate::text::clip(l, 40)
+            ));
+        }
+    }
     if let Some(bad) = evidence.iter().find(|p| !note::valid_pointer(p)) {
         return Err(format!(
             "bad evidence pointer \"{}\": use tool:reference with no spaces, commas or brackets",
@@ -435,6 +618,17 @@ fn check_new(
             return Err(format!("invalid id \"{}\"", fsx::clip(id, 60)));
         }
     }
+    let mut named: Vec<String> = Vec::new();
+    for s in supersedes {
+        if !named.contains(&s) {
+            named.push(s);
+        }
+    }
+    let body = body.unwrap_or_default();
+    let (summary, body, cut_from) = match note::fit_summary(summary, body) {
+        Some((cut, whole)) => (cut, whole, Some(summary.chars().count())),
+        None => (summary.to_string(), body.to_string(), None),
+    };
     Ok(NewNote {
         id: id.map(str::to_string),
         kind: kind.to_string(),
@@ -445,10 +639,13 @@ fn check_new(
                 "resolved"
             })
             .to_string(),
-        summary: summary.to_string(),
-        body: body.unwrap_or_default().to_string(),
+        summary,
+        body,
         evidence,
         tags: seen,
+        lane: lane.map(str::to_string),
+        supersedes: named,
+        cut_from,
     })
 }
 
@@ -459,6 +656,7 @@ fn write_new(
     agent: &str,
     new: &NewNote,
     seq: u64,
+    created: &str,
 ) -> Result<(String, String, String), String> {
     let attempts: u32 = if new.id.is_some() { 1 } else { 999 };
     for ntry in 1..=attempts {
@@ -477,12 +675,14 @@ fn write_new(
             status: new.status.clone(),
             summary: new.summary.clone(),
             agent: agent.to_string(),
-            created: fsx::now_iso(),
+            created: created.to_string(),
             evidence: new.evidence.clone(),
             tags: new.tags.clone(),
             promoted: None,
             seq: Some(seq),
             superseded: false,
+            lane: new.lane.clone(),
+            renewed: None,
             body: new.body.clone(),
             stamp: None,
             drifted: false,
@@ -508,6 +708,28 @@ const SINGLE_RESOLVE: &[&str] = &["id", "outcome", "supersede"];
 pub fn resolve(a: &Args) -> Result<Value, String> {
     let store = Store::open()?;
     let agent = a.str("agent").unwrap_or_default();
+    if let Some(lane) = a.str("lane") {
+        if let Some(extra) = ["items", "id", "supersede", "keep"]
+            .iter()
+            .find(|k| a.has(k))
+        {
+            return Err(format!(
+                "lane closes a lane's open questions on its own: drop {extra}, or send it in a second call"
+            ));
+        }
+        return close_lane(&store, agent, lane, a.str("outcome"));
+    }
+    if a.has("keep") {
+        if let Some(extra) = ["items", "id", "outcome", "supersede"]
+            .iter()
+            .find(|k| a.has(k))
+        {
+            return Err(format!(
+                "keep renews open questions on its own: drop {extra}, or send it in a second call"
+            ));
+        }
+        return keep(&store, agent, &a.list("keep"));
+    }
     let Some(items) = a.objects("items") else {
         let id = a
             .str("id")
@@ -608,6 +830,162 @@ pub fn resolve(a: &Args) -> Result<Value, String> {
     }
     pairs.push(("resolved", Value::uint(rows.len() as u64)));
     pairs.push(("notes", Value::Array(rows)));
+    if !refused.is_empty() {
+        pairs.push((
+            "refused",
+            Value::Array(refused.iter().map(Refused::to_value).collect()),
+        ));
+    }
+    Ok(Value::obj(pairs))
+}
+
+/// Resolve every open question of `lane` with one outcome.
+fn close_lane(
+    store: &Store,
+    agent: &str,
+    lane: &str,
+    outcome: Option<&str>,
+) -> Result<Value, String> {
+    if !fsx::valid_slug(lane) {
+        return Err(format!(
+            "bad lane \"{}\": use a slug",
+            crate::text::clip(lane, 40)
+        ));
+    }
+    let outcome = outcome
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Closed with lane {lane}"));
+    note::validate_outcome(&outcome)?;
+    let notes = note::load_all(store, agent)?.notes;
+    let open = |n: &&Note| n.kind == "question" && n.status == "open";
+    let ids: Vec<String> = notes
+        .iter()
+        .filter(open)
+        .filter(|n| n.lane.as_deref() == Some(lane))
+        .map(|n| n.id.clone())
+        .collect();
+    if ids.is_empty() {
+        let mut lanes: Vec<&str> = notes
+            .iter()
+            .filter(open)
+            .filter_map(|n| n.lane.as_deref())
+            .collect();
+        lanes.sort_unstable();
+        lanes.dedup();
+        let known = if lanes.is_empty() {
+            "No open question has a lane.".to_string()
+        } else {
+            format!("Lanes with open questions: {}.", lanes.join(", "))
+        };
+        return Err(format!("no open question in lane \"{lane}\". {known}"));
+    }
+    let mut done = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        if let Err(e) = resolve_one(store, agent, id, &outcome, None) {
+            let rest: Vec<&str> = ids[i + 1..].iter().map(String::as_str).collect();
+            return Err(format!(
+                "lane {lane} stopped at {id}: {e}. Resolved {} of {}: {}. Not tried: {}.",
+                done.len(),
+                ids.len(),
+                if done.is_empty() {
+                    "none".to_string()
+                } else {
+                    done.join(", ")
+                },
+                if rest.is_empty() {
+                    "none".to_string()
+                } else {
+                    rest.join(", ")
+                }
+            ));
+        }
+        done.push(id.clone());
+    }
+    Ok(Value::obj(vec![
+        ("lane", Value::str(lane)),
+        ("resolved", Value::uint(done.len() as u64)),
+        (
+            "ids",
+            Value::Array(done.into_iter().map(Value::String).collect()),
+        ),
+        ("outcome", Value::String(outcome)),
+    ]))
+}
+
+/// Keep open questions: each is asked again, its age for "answer, drop or
+/// keep" starting now. A bad id is refused alone.
+fn keep(store: &Store, agent: &str, ids: &[&str]) -> Result<Value, String> {
+    if ids.is_empty() {
+        return Err("keep is empty; pass the ids of open questions to keep".into());
+    }
+    let mut refused = Vec::new();
+    let mut good: Vec<&str> = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        let check = (|| -> Result<(), String> {
+            if good.contains(id) {
+                return Err(format!("id \"{id}\" appears twice in keep"));
+            }
+            let n = note::load_one(store, agent, id)?;
+            if n.kind != "question" || n.status != "open" {
+                return Err(format!(
+                    "note \"{id}\" is a {} {}; keep is for open questions",
+                    n.status, n.kind
+                ));
+            }
+            Ok(())
+        })();
+        match check {
+            Ok(()) => good.push(id),
+            Err(e) => refused.push(Refused::new(i, Some(id), None, e)),
+        }
+    }
+    if good.is_empty() {
+        return Err(format!(
+            "nothing kept: {} of {} ids are invalid. {}",
+            refused.len(),
+            ids.len(),
+            lines("keep", &refused)
+        ));
+    }
+    let now = fsx::now_iso();
+    let mut done: Vec<String> = Vec::new();
+    for id in &good {
+        let path = note::note_path(store, agent, id)?;
+        let _lock = store.lock(Locked::Notes(agent))?;
+        let mut n = note::load_one(store, agent, id)?;
+        n.renewed = Some(now.clone());
+        let text = n.seal();
+        fsx::write_atomic(&path, text.as_bytes(), true).map_err(|e| {
+            format!(
+                "note \"{id}\" not kept: {e}. Kept before it: {}",
+                if done.is_empty() {
+                    "none".to_string()
+                } else {
+                    done.join(", ")
+                }
+            )
+        })?;
+        done.push(id.to_string());
+    }
+    let mut pairs = Vec::new();
+    if !refused.is_empty() {
+        pairs.push((
+            "partial",
+            Value::String(partial_line(
+                "kept",
+                done.len(),
+                ids.len(),
+                "ids",
+                refused.len(),
+            )),
+        ));
+    }
+    pairs.push(("kept", Value::uint(done.len() as u64)));
+    pairs.push((
+        "ids",
+        Value::Array(done.into_iter().map(Value::String).collect()),
+    ));
+    pairs.push(("renewed", Value::String(now)));
     if !refused.is_empty() {
         pairs.push((
             "refused",

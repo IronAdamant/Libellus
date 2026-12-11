@@ -63,7 +63,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "libellus_note",
         group: "core",
-        description: "Write private notes as you work: decisions, dead ends, findings, open questions. Pass notes to write several in one call; a bad note is refused alone (refused). Taken ids fail. Replies carry ref, stamp, similar.",
+        description: "Write private notes as you work: decisions, dead ends, findings, open questions. kind context is your one current state: a new one (one per call) retires the older. Pass notes to write several in one call; a bad note is refused alone (refused).",
         params: &[
             AGENT,
             opt(
@@ -75,7 +75,7 @@ pub static TOOLS: &[Tool] = &[
             opt(
                 "summary",
                 Kind::Str,
-                "One line, up to 200 characters. Required without notes.",
+                "One line, up to 200 characters (longer: cut at a word, kept whole in body). Required without notes.",
             ),
             opt("body", Kind::Str, "Detail, under about 300 words."),
             opt("id", Kind::Str, "Slug, one or two segments (a/b). Default: from summary."),
@@ -91,6 +91,8 @@ pub static TOOLS: &[Tool] = &[
                 "Pointers as tool:reference (trammel:plan-3/step-2), not copies.",
             ),
             opt("tags", Kind::StrList, "Tag slugs."),
+            opt("lane", Kind::Str, "Lane slug."),
+            opt("supersedes", Kind::StrList, "Ids this replaces: retired now."),
         ],
         run: crate::note_cmd::add,
     },
@@ -119,6 +121,8 @@ pub static TOOLS: &[Tool] = &[
                 "One line, up to 200 characters. Required without items.",
             ),
             opt("supersede", Kind::Bool, "Mark the note replaced."),
+            opt("lane", Kind::Str, "Close its open questions."),
+            opt("keep", Kind::StrList, "Question ids to ask again later."),
         ],
         run: crate::note_cmd::resolve,
     },
@@ -140,7 +144,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "libellus_brief",
         group: "core",
-        description: "Call at session start and after compaction, before other work. One call returns your open board tasks, open questions, recent decisions, dead ends, findings, costs and a short text.",
+        description: "Call at session start and after compaction, before other work: your state, board tasks, open questions, decisions, dead ends, findings and costs, as a short text.",
         params: &[
             AGENT,
             opt("max_items", Kind::UInt, "Per section. Default 5, at most 50."),
@@ -214,6 +218,11 @@ pub static TOOLS: &[Tool] = &[
             opt("ops", Kind::Objects(OP_FIELDS, crate::plan::MAX_OPS), ""),
             opt("outline", Kind::Str, "Ids come back in added."),
             opt("parent", Kind::Str, "Task the outline goes under. Omit for projects."),
+            opt(
+                "replace",
+                Kind::Str,
+                "Project id: outline becomes its whole list (plain lines ok); same titles kept, rest dropped.",
+            ),
         ],
         run: crate::plan::run,
     },
@@ -243,6 +252,8 @@ pub(crate) const NOTE_FIELDS: &[Param] = &[
     one_of("status", false, "", note::STATUSES),
     opt("evidence", Kind::StrList, ""),
     opt("tags", Kind::StrList, ""),
+    opt("lane", Kind::Str, ""),
+    opt("supersedes", Kind::StrList, ""),
 ];
 
 pub(crate) const RESOLVE_FIELDS: &[Param] = &[
@@ -321,8 +332,19 @@ pub fn note_full(n: &Note) -> Value {
     if let Some(pr) = &n.promoted {
         p.push(("promoted", Value::str(pr)));
     }
+    push_lane(&mut p, n);
     push_stamp(&mut p, n);
     Value::obj(p)
+}
+
+/// `lane` and `renewed`, when the note has them.
+fn push_lane(p: &mut Vec<(&'static str, Value)>, n: &Note) {
+    if let Some(l) = &n.lane {
+        p.push(("lane", Value::str(l)));
+    }
+    if let Some(r) = &n.renewed {
+        p.push(("renewed", Value::str(r)));
+    }
 }
 
 /// `stamp` when the note has one, and `drifted: true` when the file no
@@ -363,6 +385,7 @@ fn note_value(n: &Note, body: bool) -> Value {
     if let Some(pr) = &n.promoted {
         p.push(("promoted", Value::str(pr)));
     }
+    push_lane(&mut p, n);
     push_stamp(&mut p, n);
     if body {
         if n.body.chars().count() > LS_BODY_CHARS {
@@ -513,6 +536,8 @@ fn cursor_rank(all: &[Note], cursor: &str) -> Result<usize, String> {
         promoted: None,
         seq,
         superseded: false,
+        lane: None,
+        renewed: None,
         body: String::new(),
         stamp: None,
         drifted: false,

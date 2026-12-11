@@ -131,18 +131,25 @@ The brief is plain text, short enough to paste straight back in:
 # Libellus brief for main
 
 ## Current state
-- retry-wrapper-...: Retry wrapper is in src/http.rs; GET is done, POST next (2d)
-  This state is older than the newest decision (retry-only-idempotent-methods, 3h). Write a fresh one: libellus_note --kind context.
+- retry-wrapper-...: Retry wrapper is in src/http.rs; GET is done, POST next (2d; 3 later notes may overtake it. Write a fresh state: libellus_note --kind context)
 
 ## Board
-- [~] relaunch > copy > about-page: About page (4d, stale)
+- [~] relaunch > copy > about-page: About page (3d, stale)
 - [ ] relaunch > build > retry-post: Retry POST requests (1d)
 Stale: 1 doing task unchanged for 3d or more. Close each or set its status with libellus_plan.
-- board: 4 todo, 2 doing, 0 blocked, 3 done, 0 dropped, 1 archived projects
+- project old-order: Order of 4 Dec, 11 open (7d, possibly stale: no change for 3d or more, not shown as work)
+- project relaunch: Relaunch, 6 open (1d)
+A possibly stale project may mirror an order that changed. Replace its list: libellus_plan replace=old-order outline="- [ ] first task\n- [ ] next"; or close it: libellus_plan ops=[{"set":{"id":"old-order","status":"dropped"}}].
+- board: 15 todo, 3 doing, 0 blocked, 3 done, 0 dropped, 1 archived projects
 
-## Open questions (3)
+## Open questions (3 fresh, 1 over 3d)
 - retry-put-too: Should the retry wrapper cover PUT requests? (5h) [+1 similar: does-retry-apply-to-put]
 - which-backoff: Which backoff for uploads? (1d)
+
+## Old questions (1, not asked for 3d): answer, drop or keep each
+- lane-2-port: Which port does lane two use? [lane lane-2] (6d)
+Answer or drop: libellus_resolve items=[{"id":"lane-2-port","outcome":"<the answer, or Dropped: why>"}]. Keep (asked again in 3d): libellus_resolve keep=["lane-2-port"].
+A finished lane closes all its questions: libellus_resolve lane=lane-2.
 
 ## Looks answered (1)
 - which-backoff (1d): decision backoff-for-uploads (3h) Exponential backoff for uploads, capped at 30 s
@@ -169,13 +176,22 @@ when it would pass 8 KiB it shows fewer items per section, and the state
 note's body is kept as whole lines and sentences, with the call that returns
 the rest.
 
-The brief points at stale state instead of repeating it:
+The brief never shows an old thing as current:
 
-- A state note older than the newest decision by a day or more says so, with
-  the call that writes a fresh one. A state note older than
-  `LIBELLUS_STATE_DAYS` (7) is left out, with one line naming it and how to
-  read it.
+- The state line is your newest `context` note. When you wrote notes after
+  it (in a later call; a batch's own items are not later), the same line
+  says how many "may overtake it", with the call that writes a fresh state. A state retired by a later note (below) is not shown:
+  one line names it. A state older than `LIBELLUS_STATE_DAYS` (3) is not
+  shown either: one line names it and how to read it.
 - A `doing` task unchanged for `LIBELLUS_DOING_DAYS` (3) is marked `stale`.
+- Each project shows its age (the newest change anywhere in it). A project
+  with no change for `LIBELLUS_PROJECT_DAYS` (3) is "possibly stale": its
+  tasks are not listed as work, and the brief gives the calls to replace its
+  list or close it.
+- Open questions not asked for `LIBELLUS_QUESTION_DAYS` (3) are counted
+  apart (`3 fresh, 1 over 3d`) and listed under "Old questions" for you to
+  answer, drop or keep. Keep (`libellus_resolve keep=[ids]`) asks again
+  later.
 - Open questions that look alike fold into one line (`[+1 similar: id]`).
   Writing a new open question that looks like one already open names it in
   the reply (`similar`), so you can resolve one. Nothing is merged or
@@ -195,7 +211,7 @@ Every note has a **kind**:
 
 | Kind | Use it for |
 |---|---|
-| `context` | where things stand right now (the newest one is the brief's "Current state") |
+| `context` | where things stand right now: your one state slot (the newest is the brief's "Current state"; a new one retires the older) |
 | `decision` | a choice you made, and why |
 | `question` | something still unsure; starts open until you resolve it |
 | `dead-end` | an approach you tried and ruled out |
@@ -205,6 +221,26 @@ A note is `open` or `resolved`. Questions start open; other kinds start
 resolved. To mark a decision as replaced, resolve it with `--supersede`, or
 with an outcome that starts `SUPERSEDED:` or `REVERSED:`. Evidence is a
 pointer such as `trammel:plan-3/step-2`, not a copy of the proof.
+
+When something overturns what you wrote, say so in the same call:
+
+```sh
+# A new state retires your older state notes by itself.
+libellus note --kind context --summary "Old folders deleted with the owner's approval"
+# Any note can retire the notes it overturns: they leave the brief and stay readable by id.
+libellus note --kind decision --summary "Deletion approved" --supersedes ask-delete --supersedes slow-build
+# Questions carry their lane; one call closes the lane's questions.
+libellus note --kind question --lane lane-2 --summary "Which port does lane two use?"
+libellus resolve --lane lane-2
+# Keep an old question open and ask it again later.
+libellus resolve --keep which-backoff
+```
+
+The reply names what it retired (`retired`). Write one state per call: a
+batch with two or more `context` items takes no state slot and retires
+nothing. A summary over 200 characters
+is not refused: it is cut at the end of a word (`...`), the whole text opens
+the body, and the reply warns; a batch never lands partly for that.
 
 Every note Libellus writes carries a `stamp`: the
 [Sigillum](https://github.com/IronAdamant/Sigillum) `sha256-c1` stamp of the
@@ -258,6 +294,19 @@ A plan can be an outline, a markdown checkbox list:
 spaces or a tab per level, at most six levels. Ids come from the titles
 (`about-page`) and are returned. A mistake in a line is an error naming the
 line, and nothing is written.
+
+When the order of work changes, replace a project's whole list in one call,
+from a plain list (boxes optional):
+
+```sh
+libellus plan --agent main --replace relaunch --outline "- Retry POST requests
+- About page
+- Payment form"
+```
+
+A line whose title matches a task in the project keeps that task (moved to
+its place in the order); a new line is added; an open task the list leaves
+out is dropped. The reply says which were `kept`, `added` and `closed`.
 
 The rules: a task cannot be done while a child is open; dropping a task
 drops its open children; reopening a child reopens the parents that closed
@@ -491,11 +540,30 @@ latest context size (flagged for a refresh past 350,000), and a projection:
 percent per hour, measured from the readings and the tokens recorded between
 them, and when the 80% and 100% lines are reached. With fewer than two
 readings it says what is missing. The brief carries a `Spend:` line when
-there is something to say. Settings: `LIBELLUS_CONTEXT_WARN` (350000) and
-`LIBELLUS_PAUSE_AT` (80). The tokens that count toward a limit are taken as
+there is something to say; it names an agent to refresh (with the age of its
+newest entry) only when that entry is within `LIBELLUS_SPEND_HOURS` (2), as
+an agent that has ended cannot be refreshed. The ledger still shows every
+agent. Settings: `LIBELLUS_CONTEXT_WARN` (350000), `LIBELLUS_PAUSE_AT` (80)
+and `LIBELLUS_SPEND_HOURS` (2). The tokens that count toward a limit are taken as
 `tokens_in + tokens_out + cache_write`; reading the cache again is left out.
 
 ## Upgrading
+
+1.9.0 reads a 1.8 store unchanged: no note or task is rewritten by a read,
+and the first new state note retires the old one. It writes two new note
+keys, `lane` and `renewed`, only when a call asks for them; 1.7 and 1.8 keep
+those as unknown keys (a `check` warning, never an error). Writes that
+change shape: a note of kind `context` now retires every older state note
+of that agent; a summary over 200 characters is cut and kept, where 1.8
+refused it; `replace` and stale projects renumber and drop board tasks only
+when called. The brief changes: the state line carries its later-note count,
+a retired or old state is not shown as current, `LIBELLUS_STATE_DAYS` falls
+from 7 to 3, projects carry ages, and old open questions are listed apart.
+A state is one thing: a batch with two or more `context` items takes no state
+slot and retires nothing (as in 1.8, with a warning), so an older caller that
+saves several lines as `context` notes, such as Mem-Harness 0.11 and earlier,
+cannot retire the real state. Mem-Harness 0.12.0 sends those lines as
+findings.
 
 1.8.0 reads a 1.7 store unchanged and writes no new frontmatter
 key, so 1.7 keeps reading what it writes. Two replies change: a note or

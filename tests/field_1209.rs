@@ -90,7 +90,7 @@ fn old_state_is_left_out_and_newer_decisions_flag_it() {
     let state = section(&brief, "## Current state\n");
     assert_eq!(
         state.trim_end(),
-        "- none shown: the newest state note, old-state, is 10d old, over 7d (LIBELLUS_STATE_DAYS). Read it with libellus_get --id old-state; write a fresh one with libellus_note --kind context.",
+        "- none shown: the newest state note, old-state, is 10d old, over 3d (LIBELLUS_STATE_DAYS). Read it with libellus_get --id old-state; write a fresh one with libellus_note --kind context.",
         "{brief}"
     );
     // The limit is a setting.
@@ -100,8 +100,9 @@ fn old_state_is_left_out_and_newer_decisions_flag_it() {
         state.starts_with("- old-state: On the retry branch (10d)\n  Next edit the client.\n"),
         "{wide}"
     );
-    // A state three days older than the newest decision says so, with the call.
-    hand_note(&dir, "newer-state", "context", "On main", &days_ago(3), "");
+    // A state with a later decision says so in its line, with the call
+    // (1.9.0; 1.8 said it on a second line).
+    hand_note(&dir, "newer-state", "context", "On main", &days_ago(2), "");
     ok(
         &dir,
         &[
@@ -117,11 +118,7 @@ fn old_state_is_left_out_and_newer_decisions_flag_it() {
     let brief = ok(&dir, &["brief"]);
     let state = section(&brief, "## Current state\n");
     assert!(
-        state.starts_with("- newer-state: On main (3d)\n"),
-        "{brief}"
-    );
-    assert!(
-        state.contains("  This state is older than the newest decision (use-queue, 0m). Write a fresh one: libellus_note --kind context.\n"),
+        state.starts_with("- newer-state: On main (2d; 1 later note may overtake it. Write a fresh state: libellus_note --kind context)\n"),
         "{brief}"
     );
     // Every note line carries its age.
@@ -130,7 +127,7 @@ fn old_state_is_left_out_and_newer_decisions_flag_it() {
     let reply = talk_env(
         &dir,
         call("libellus_brief", r#"{"agent":"main"}"#, 1).as_bytes(),
-        &[("LIBELLUS_STATE_DAYS", "2")],
+        &[("LIBELLUS_STATE_DAYS", "1")],
     );
     assert!(
         reply[0].contains(r#"state_left_out\":{\"id\":\"newer-state\""#),
@@ -359,11 +356,9 @@ fn long_bodies_end_at_a_sentence_with_the_call_for_the_rest() {
 fn a_partial_batch_over_mcp_is_not_an_error_and_says_so_first() {
     let dir = project("f1209-mcp");
     init(&dir);
-    let long = "y".repeat(201);
-    let args = format!(
-        r#"{{"agent":"main","notes":[{{"kind":"finding","summary":"kept"}},{{"kind":"finding","summary":"{long}"}}]}}"#
-    );
-    let reply = talk(&dir, call("libellus_note", &args, 1).as_bytes());
+    // 1.9.0: a long summary is kept (field_1211); a bad tag is still refused.
+    let args = r#"{"agent":"main","notes":[{"kind":"finding","summary":"kept"},{"kind":"finding","summary":"bad tag","tags":["Not A Slug"]}]}"#;
+    let reply = talk(&dir, call("libellus_note", args, 1).as_bytes());
     assert!(is_ok(&reply[0]), "{}", reply[0]);
     assert!(
         reply[0]
@@ -371,7 +366,11 @@ fn a_partial_batch_over_mcp_is_not_an_error_and_says_so_first() {
         "{}",
         reply[0]
     );
-    assert!(reply[0].contains(r#"\"limit\":200"#), "{}", reply[0]);
+    assert!(
+        reply[0].contains(r#"bad tag \\\"Not A Slug\\\""#),
+        "{}",
+        reply[0]
+    );
     // The plan stays all or nothing: its ops depend on each other.
     let args = r#"{"agent":"main","ops":[{"add":{"title":"Kept?","id":"k"}},{"set":{"id":"missing","status":"done"}}]}"#;
     let reply = talk(&dir, call("libellus_plan", args, 2).as_bytes());

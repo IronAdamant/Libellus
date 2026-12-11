@@ -39,6 +39,10 @@ pub struct Report {
     pub dropped: Vec<String>,
     /// (project id, archive folder name)
     pub archived: Vec<(String, String)>,
+    /// `replace`: tasks found in the new list by title.
+    pub kept: Vec<String>,
+    /// `replace`: open tasks left out of the new list, now dropped.
+    pub left_out: Vec<String>,
 }
 
 /// Apply ops to a board in memory. Nothing touches the disk.
@@ -468,6 +472,102 @@ impl Engine {
         Ok(())
     }
 
+    /// Make `project`'s task list the list `items`, in its order. A line
+    /// whose title (case and spacing aside) matches a task in the project is
+    /// that task, kept and moved to its place; its box, when the line has
+    /// one, sets its status. Other lines are added (todo when they have no
+    /// box). Open tasks the list leaves out are dropped; closed ones stay as
+    /// history. Kept and added tasks take new sequence numbers, so siblings
+    /// list in the order given.
+    pub fn replace(&mut self, project: &str, items: &[OutlineItem]) -> Result<(), String> {
+        let root = self.exists(project)?;
+        if !root.parent.is_empty() {
+            return Err(format!(
+                "replace takes a project (a top-level task); \"{project}\" is under \"{}\"",
+                root.parent
+            ));
+        }
+        let mut rest: Vec<String> = self.board.descendants(project);
+        let open_before: BTreeSet<String> = rest
+            .iter()
+            .filter(|id| self.board.get(id).is_some_and(|t| is_open(&t.status)))
+            .cloned()
+            .collect();
+        let mut stack: Vec<String> = Vec::new();
+        for item in items {
+            stack.truncate(item.level);
+            let parent = stack.last().cloned().unwrap_or_else(|| project.to_string());
+            let want = same_title(&item.title);
+            let found = rest
+                .iter()
+                .position(|id| {
+                    self.board
+                        .get(id)
+                        .is_some_and(|t| is_open(&t.status) && same_title(&t.title) == want)
+                })
+                .or_else(|| {
+                    rest.iter().position(|id| {
+                        self.board
+                            .get(id)
+                            .is_some_and(|t| same_title(&t.title) == want)
+                    })
+                });
+            let id = match found {
+                Some(at) => {
+                    let id = rest.remove(at);
+                    if self.board.tasks[&id].parent != parent {
+                        self.move_task(&id, &parent)
+                            .map_err(|e| format!("outline line {}: {e}", item.line))?;
+                    }
+                    if let Some(status) = item.status {
+                        self.change_status(&id, status, &self.agent.clone());
+                    }
+                    let seq = self.next_seq;
+                    self.next_seq += 1;
+                    self.board.tasks.get_mut(&id).expect("on the board").seq = seq;
+                    self.touch(&id);
+                    self.report.kept.push(id.clone());
+                    id
+                }
+                None => self
+                    .add(&Add {
+                        title: &item.title,
+                        id: None,
+                        parent: Some(&parent),
+                        owner: None,
+                        status: Some(item.status.unwrap_or("todo")),
+                        waits_on: None,
+                    })
+                    .map_err(|e| format!("outline line {}: {e}", item.line))?,
+            };
+            stack.push(id);
+        }
+        let by = self.agent.clone();
+        for id in rest {
+            if !open_before.contains(&id) {
+                continue;
+            }
+            // A task under one dropped here is already dropped by the cascade.
+            if self.board.get(&id).is_some_and(|t| is_open(&t.status)) {
+                self.change_status(&id, "dropped", &by);
+            }
+            // Listed after the new list, as history.
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            self.board.tasks.get_mut(&id).expect("on the board").seq = seq;
+            self.board.tasks.get_mut(&id).expect("on the board").outcome =
+                Some("Left out when the project's list was replaced".to_string());
+            self.touch(&id);
+            self.report.left_out.push(id);
+        }
+        self.report
+            .dropped
+            .retain(|d| !self.report.left_out.contains(d));
+        self.board.reindex();
+        self.touch(project);
+        Ok(())
+    }
+
     /// Closed projects, to move into the archive after the writes.
     pub fn closed_projects(&self) -> Vec<String> {
         self.board
@@ -491,7 +591,8 @@ impl Engine {
 pub struct OutlineItem {
     pub line: usize,
     pub level: usize,
-    pub status: &'static str,
+    /// `None` for a plain line in a `replace` list: no status of its own.
+    pub status: Option<&'static str>,
     pub title: String,
 }
 
@@ -559,7 +660,7 @@ pub fn parse_outline(text: &str) -> Result<Vec<OutlineItem>, String> {
         out.push(OutlineItem {
             line: line_no,
             level,
-            status,
+            status: Some(status),
             title: title.to_string(),
         });
     }
@@ -573,6 +674,65 @@ pub fn parse_outline(text: &str) -> Result<Vec<OutlineItem>, String> {
         ));
     }
     Ok(out)
+}
+
+/// A title as `replace` compares it: case, spacing and a closing full stop
+/// aside.
+fn same_title(t: &str) -> String {
+    t.trim()
+        .trim_end_matches('.')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Parse the list `replace` takes: outline lines, or plain ones. A line may
+/// start with `- `, `* `, `+ ` or `1. `, then a box; a line with no box
+/// (`- Title`, `Title`) has no status of its own. Indentation is as in an
+/// outline.
+pub fn parse_list(text: &str) -> Result<Vec<OutlineItem>, String> {
+    let mut lines = Vec::new();
+    for (i, raw) in text.split('\n').enumerate() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let body = line.trim_start();
+        let indent = &line[..line.len() - body.len()];
+        let rest = body
+            .strip_prefix("- ")
+            .or_else(|| body.strip_prefix("* "))
+            .or_else(|| body.strip_prefix("+ "))
+            .or_else(|| {
+                let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+                (digits > 0 && digits <= 3)
+                    .then(|| &body[digits..])
+                    .and_then(|r| r.strip_prefix(". ").or_else(|| r.strip_prefix(") ")))
+            })
+            .unwrap_or(body)
+            .trim_start();
+        let boxed = rest.len() >= 3 && rest.starts_with('[') && rest.as_bytes()[2] == b']';
+        lines.push((i + 1, indent, boxed, rest));
+    }
+    let mut outline = String::new();
+    let mut plain: Vec<bool> = Vec::new();
+    for (_, indent, boxed, rest) in &lines {
+        if rest.trim().is_empty() {
+            outline.push('\n');
+            continue;
+        }
+        if *boxed {
+            outline.push_str(&format!("{indent}- {rest}\n"));
+        } else {
+            outline.push_str(&format!("{indent}- [ ] {rest}\n"));
+        }
+        plain.push(!*boxed);
+    }
+    let mut items = parse_outline(&outline)?;
+    for (item, plain) in items.iter_mut().zip(plain) {
+        if plain {
+            item.status = None;
+        }
+    }
+    Ok(items)
 }
 
 /// Add an outline under `parent` (or as new projects).
@@ -594,7 +754,7 @@ pub fn apply_outline(
                 id: None,
                 parent: under,
                 owner: None,
-                status: Some(item.status),
+                status: Some(item.status.unwrap_or("todo")),
                 waits_on: None,
             })
             .map_err(|err| format!("outline line {}: {err}", item.line))?;
@@ -669,6 +829,12 @@ fn run_in(store: &Store, a: &Args) -> Result<Value, String> {
     board::check_agent(agent, "agent")?;
     let ops = a.objects("ops").unwrap_or(&[]);
     let outline = a.str("outline");
+    let replace = a.str("replace");
+    if replace.is_some() && (outline.is_none() || a.has("parent")) {
+        return Err(
+            "replace takes outline, the project's whole new list (plain lines are fine), and no parent".into(),
+        );
+    }
     if a.has("parent") && outline.is_none() {
         return Err(
             "parent places an outline; pass outline with it, or use ops add with parent".into(),
@@ -678,9 +844,10 @@ fn run_in(store: &Store, a: &Args) -> Result<Value, String> {
         return Err("pass ops (add, set, remove) or an outline".into());
     }
     // Parse the outline before taking the lock: a typo costs nothing.
-    let items = match outline {
-        Some(text) => Some(parse_outline(text)?),
-        None => None,
+    let items = match (outline, replace) {
+        (Some(text), Some(_)) => Some(parse_list(text)?),
+        (Some(text), None) => Some(parse_outline(text)?),
+        (None, _) => None,
     };
     let dir = board::board_dir(store)?;
     fsx::make_private_dir(&dir)?;
@@ -697,9 +864,15 @@ fn run_in(store: &Store, a: &Args) -> Result<Value, String> {
         apply_op(&mut e, op)
             .map_err(|err| format!("nothing written: ops[{i}] ({}): {err}", op_label(op)))?;
     }
-    if let Some(items) = &items {
-        apply_outline(&mut e, items, a.str("parent").filter(|p| !p.is_empty()))
-            .map_err(|err| format!("nothing written: {err}"))?;
+    match (&items, replace) {
+        (Some(items), Some(project)) => e
+            .replace(project, items)
+            .map_err(|err| format!("nothing written: {err}"))?,
+        (Some(items), None) => {
+            apply_outline(&mut e, items, a.str("parent").filter(|p| !p.is_empty()))
+                .map_err(|err| format!("nothing written: {err}"))?
+        }
+        (None, _) => {}
     }
     e.finish()
         .map_err(|err| format!("nothing written: {err}"))?;
@@ -792,14 +965,26 @@ fn reply(r: &Report, written: usize, html: Result<std::path::PathBuf, String>) -
     let updated: Vec<String> = r
         .updated
         .iter()
-        .filter(|u| !r.closed.contains(u) && !r.reopened.contains(u) && !r.dropped.contains(u))
+        .filter(|u| {
+            !r.closed.contains(u)
+                && !r.reopened.contains(u)
+                && !r.dropped.contains(u)
+                && !r.kept.contains(u)
+                && !r.left_out.contains(u)
+        })
         .cloned()
         .collect();
+    if !r.kept.is_empty() {
+        p.push(("kept", list(&r.kept)));
+    }
     if !updated.is_empty() {
         p.push(("updated", list(&updated)));
     }
     if !r.removed.is_empty() {
         p.push(("removed", list(&r.removed)));
+    }
+    if !r.left_out.is_empty() {
+        p.push(("closed", list(&r.left_out)));
     }
     if !r.closed.is_empty() {
         p.push(("closed_by_children", list(&r.closed)));
@@ -841,7 +1026,10 @@ mod tests {
     #[test]
     fn outline_levels_and_boxes() {
         let items = parse_outline("- [ ] P\n  - [~] A\n\t\t- [x] B\n  - [!] C\n- [-] Q\n").unwrap();
-        let got: Vec<(usize, &str)> = items.iter().map(|i| (i.level, i.status)).collect();
+        let got: Vec<(usize, &str)> = items
+            .iter()
+            .map(|i| (i.level, i.status.unwrap_or("?")))
+            .collect();
         assert_eq!(
             got,
             vec![

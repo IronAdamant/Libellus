@@ -15,14 +15,18 @@ const HELP: &str = r#"libellus: a private notepad and number ledger for AI agent
 USAGE
   libellus init                       create .libellus/ in this folder
   libellus note --agent A --kind K --summary S [--body B] [--id I] [--status open|resolved]
-                [--evidence tool:ref]... [--tags T]...
+                [--evidence tool:ref]... [--tags T]... [--lane SLUG] [--supersedes ID]...
   libellus note --agent A --notes '[{"kind":"decision","summary":"..."}, ...]'
+                                      item keys also: supersedes (ids), lane
   libellus note --agent A --notes-file PATH      a batch of up to 50 notes
   libellus get --agent A --id I
   libellus resolve --agent A --id I --outcome TEXT [--supersede]
   libellus resolve --agent A --items '[{"id":"...","outcome":"..."}]'   (or --items-file PATH)
+  libellus resolve --agent A --lane SLUG [--outcome TEXT]     close every open question of a lane
+  libellus resolve --agent A --keep ID...                     keep old questions open (renewed)
   libellus plan --agent A --ops '[{"add":{"title":"..."}}, {"set":{"id":"x","status":"done"}}]'
   libellus plan --agent A --outline-file PATH [--parent ID]   (or --ops-file, --outline TEXT)
+  libellus plan --agent A --replace PROJECT --outline TEXT    make the outline the project's whole list
   libellus board --agent A [--owner A] [--project ID] [--open_only false] [--include_archived]
   libellus board --html [--out PATH]          write the read-only page (default .libellus/board.html)
   libellus ls --agent A [--kind K] [--status S] [--limit N] [--offset N] [--before_id ID] [--bodies]
@@ -468,4 +472,35 @@ fn split_brief_host(argv: &[String]) -> Result<(Vec<String>, Option<String>), St
         }
     }
     Ok((rest, host))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A flag a tool takes must be in the usage text, so the next new one is
+    /// not forgotten in silence.
+    #[test]
+    fn the_help_names_every_flag_a_tool_takes() {
+        let mut missing = Vec::new();
+        for tool in tools::TOOLS {
+            for p in tool.params {
+                let flag = format!("--{}", p.name);
+                if !HELP.contains(&flag) {
+                    missing.push(format!("{} {flag}", tool.name));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "not in the help: {missing:?}");
+        // The 1.9.0 arguments, and the batch item keys that go with them.
+        for need in [
+            "--supersedes",
+            "--lane",
+            "--keep",
+            "--replace",
+            "supersedes (ids), lane",
+        ] {
+            assert!(HELP.contains(need), "the help lacks {need}");
+        }
+    }
 }
