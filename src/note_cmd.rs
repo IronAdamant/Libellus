@@ -20,6 +20,8 @@
 //! `context` note is the agent's one state slot: writing one retires every
 //! older state note of that agent in the same call. A batch with two or more
 //! `context` items writes them as plain context notes, as 1.8 did, and warns.
+//! A `context` item tagged `from-compact` (a compaction line from Mem-Harness
+//! 0.11 or older) is written as a `finding` and never takes the slot.
 
 use crate::fsx;
 use crate::json::Value;
@@ -29,6 +31,9 @@ use crate::tool::{field, field_list, field_str, Args, MAX_STRING};
 
 /// Most notes or resolves in one call.
 pub const MAX_BATCH: usize = 50;
+
+/// Said once per call that wrote a compaction line as a finding.
+const COMPACT_WARNING: &str = "a context note tagged from-compact is a compaction line, not a state: written as a finding, no state slot taken, nothing retired. To write your state, send a context note without that tag.";
 
 /// Characters of an item's text quoted back in a refusal.
 const START_CHARS: usize = 60;
@@ -47,9 +52,17 @@ struct NewNote {
     supersedes: Vec<String>,
     /// Characters of the summary as sent, when it was cut to fit.
     cut_from: Option<usize>,
+    /// A `context` item tagged `from-compact`: a compaction line from an
+    /// older Mem-Harness, written as a `finding`, never a state.
+    from_compact: bool,
 }
 
 impl NewNote {
+    /// The warning for a compaction line written as a finding.
+    fn compact_warning(&self) -> Option<String> {
+        self.from_compact.then(|| COMPACT_WARNING.to_string())
+    }
+
     /// The warning for a summary cut to fit.
     fn cut_warning(&self) -> Option<String> {
         self.cut_from.map(|n| {
@@ -177,6 +190,7 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
         likeness.check(&id, &new);
         let mut after = After::default();
         after.warnings.extend(new.cut_warning());
+        after.warnings.extend(new.compact_warning());
         after.retire_named(store, agent, &id, &new, "");
         if new.kind == "context" {
             after.retire_states(store, agent, &id);
@@ -259,8 +273,8 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
     // never counts them as later than the batch's own state.
     let at_batch = fsx::now_iso();
     // A state is one thing: only a batch with exactly one context item
-    // writes a state. Several are plain context notes, as in 1.8 (an older
-    // caller saving lines as context must not retire the real state).
+    // writes a state. Several are plain context notes, as in 1.8. (Items
+    // tagged from-compact are already findings here: see `check_new`.)
     let states = batch.iter().filter(|n| n.kind == "context").count();
     for (i, new) in batch.iter().enumerate() {
         match write_new(&notes_dir, agent, new, first + i as u64, &at_batch) {
@@ -318,6 +332,9 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
     }
     if let Some(id) = state {
         after.retire_states(store, agent, &id);
+    }
+    if batch.iter().any(|n| n.from_compact) {
+        after.warnings.push(COMPACT_WARNING.to_string());
     }
     if states > 1 {
         after.warnings.push(format!(
@@ -384,7 +401,7 @@ impl After {
         };
         let older: Vec<String> = loaded.notes[..at]
             .iter()
-            .filter(|n| n.kind == "context" && !n.superseded)
+            .filter(|n| n.is_state() && !n.superseded)
             .map(|n| n.id.clone())
             .collect();
         for id in older {
@@ -629,6 +646,9 @@ fn check_new(
         Some((cut, whole)) => (cut, whole, Some(summary.chars().count())),
         None => (summary.to_string(), body.to_string(), None),
     };
+    // A compaction line from an older Mem-Harness is a finding, not a state.
+    let from_compact = kind == "context" && seen.iter().any(|t| t == note::FROM_COMPACT);
+    let kind = if from_compact { "finding" } else { kind };
     Ok(NewNote {
         id: id.map(str::to_string),
         kind: kind.to_string(),
@@ -646,6 +666,7 @@ fn check_new(
         lane: lane.map(str::to_string),
         supersedes: named,
         cut_from,
+        from_compact,
     })
 }
 

@@ -342,7 +342,7 @@ impl<'a> View<'a> {
         old_open.reverse();
         old_open.sort_by_key(|n| crate::fsx::epoch_of(asked(n)).unwrap_or(i64::MIN));
         let fresh_total = open.len();
-        let at = notes.iter().rposition(|n| n.kind == "context");
+        let at = notes.iter().rposition(Note::is_state);
         let mut state = match at.map(|i| &notes[i]) {
             Some(n) if n.superseded => State::Retired(n),
             Some(n) => State::Shown(n),

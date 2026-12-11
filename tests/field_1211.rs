@@ -200,8 +200,9 @@ fn a_new_state_retires_the_old_one_in_the_same_call() {
 
 #[test]
 fn several_context_items_in_one_batch_take_no_slot_as_in_1_8() {
-    // Mem-Harness 0.11 and older save compaction lines as context items in
-    // one batch: they must not retire the real state or each other.
+    // Untagged context items in one batch (a caller that is not a compaction
+    // line, whose lines are tagged from-compact and handled below): they must
+    // not retire the real state or each other.
     let dir = project("f1211-many-contexts");
     init(&dir);
     ok(
@@ -221,7 +222,7 @@ fn several_context_items_in_one_batch_take_no_slot_as_in_1_8() {
         &[
             "note",
             "--notes",
-            r#"[{"kind":"context","id":"c1","summary":"Line one","tags":["from-compact"]},{"kind":"context","id":"c2","summary":"Line two","tags":["from-compact"]},{"kind":"context","id":"c3","summary":"Line three","tags":["from-compact"]}]"#,
+            r#"[{"kind":"context","id":"c1","summary":"Line one"},{"kind":"context","id":"c2","summary":"Line two"},{"kind":"context","id":"c3","summary":"Line three"}]"#,
         ],
     ));
     assert_eq!(out.get("written").and_then(Value::as_u64), Some(3));
@@ -822,4 +823,183 @@ fn the_spend_line_names_only_agents_with_a_recent_entry() {
     // The setting widens the window.
     let wide = ok_env(&dir, &["brief"], &[("LIBELLUS_SPEND_HOURS", "8")]);
     assert!(wide.contains("ended 400000 (5h ago)"), "{wide}");
+}
+
+/// What Mem-Harness 0.11.0 and older send after a compaction: lines as
+/// `context` items tagged `from-compact`.
+#[test]
+fn compaction_lines_from_an_older_harness_never_take_the_state_slot() {
+    let dir = project("f1211-compact");
+    init(&dir);
+    ok(
+        &dir,
+        &[
+            "note",
+            "--agent",
+            "probe",
+            "--kind",
+            "context",
+            "--summary",
+            "s",
+            "--id",
+            "probe/state",
+        ],
+    );
+    let state_of = |dir: &Path| {
+        let brief = ok(dir, &["brief", "--agent", "probe"]);
+        section(&brief, "## Current state\n").to_string()
+    };
+    // Several lines.
+    let out = parsed(&ok(
+        &dir,
+        &[
+            "note",
+            "--agent",
+            "probe",
+            "--notes",
+            r#"[{"kind":"context","summary":"p one","tags":["from-compact"]},{"kind":"context","summary":"p two","tags":["from-compact"]},{"kind":"finding","summary":"p three"}]"#,
+        ],
+    ));
+    assert!(out.get("retired").is_none(), "{}", out.to_json());
+    let warnings = strs(out.get("warnings"));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("from-compact"), "{warnings:?}");
+    assert!(
+        state_of(&dir).starts_with("- probe/state: s ("),
+        "{}",
+        state_of(&dir)
+    );
+    // One line: it used to take the slot and retire the real state.
+    let out = parsed(&ok(
+        &dir,
+        &[
+            "note",
+            "--agent",
+            "probe",
+            "--notes",
+            r#"[{"kind":"context","summary":"p four","tags":["from-compact"]},{"kind":"finding","summary":"p five"}]"#,
+        ],
+    ));
+    assert!(out.get("retired").is_none(), "{}", out.to_json());
+    assert_eq!(strs(out.get("warnings")).len(), 1, "{}", out.to_json());
+    assert!(
+        state_of(&dir).starts_with("- probe/state: s ("),
+        "{}",
+        state_of(&dir)
+    );
+    // The single form too; the line is kept as a finding with its tag.
+    let out = parsed(&ok(
+        &dir,
+        &[
+            "note",
+            "--agent",
+            "probe",
+            "--kind",
+            "context",
+            "--summary",
+            "p six",
+            "--tags",
+            "from-compact",
+            "--id",
+            "p-six",
+        ],
+    ));
+    assert_eq!(out.get("kind").and_then(Value::as_str), Some("finding"));
+    assert!(out.get("retired").is_none(), "{}", out.to_json());
+    assert_eq!(strs(out.get("warnings")).len(), 1, "{}", out.to_json());
+    let got = parsed(&ok(&dir, &["get", "--agent", "probe", "--id", "p-six"]));
+    assert_eq!(got.get("kind").and_then(Value::as_str), Some("finding"));
+    assert!(got.to_json().contains("from-compact"), "{}", got.to_json());
+    assert!(
+        state_of(&dir).starts_with("- probe/state: s ("),
+        "{}",
+        state_of(&dir)
+    );
+    let real = fs::read_to_string(dir.join(".libellus/agents/probe/notes/probe/state.md")).unwrap();
+    assert!(!real.contains("superseded"), "{real}");
+    // An untagged state still takes the slot and retires the old one.
+    let out = parsed(&ok(
+        &dir,
+        &[
+            "note",
+            "--agent",
+            "probe",
+            "--kind",
+            "context",
+            "--summary",
+            "next",
+            "--id",
+            "next",
+        ],
+    ));
+    assert_eq!(strs(out.get("retired")), vec!["probe/state"]);
+}
+
+#[test]
+fn a_from_compact_context_note_written_by_1_8_is_never_the_state() {
+    let dir = project("f1211-old-compact");
+    init(&dir);
+    ok(
+        &dir,
+        &[
+            "note",
+            "--kind",
+            "context",
+            "--id",
+            "real",
+            "--summary",
+            "The real state",
+        ],
+    );
+    // As 1.8 stored it: kind context, tagged, written after the real state.
+    set_time(
+        &dir.join(".libellus/agents/main/notes/real.md"),
+        "created",
+        &days_ago(1),
+    );
+    let notes = dir.join(".libellus/agents/main/notes");
+    fs::write(
+        notes.join("line.md"),
+        format!(
+            "---\nkind: context\nstatus: resolved\nsummary: A compaction line\nagent: main\ncreated: {}\ntags: [from-compact]\n---\n\nbody\n",
+            fsx::now_iso()
+        )
+,
+    )
+    .unwrap();
+    let brief = ok(&dir, &["brief"]);
+    let state = section(&brief, "## Current state\n");
+    assert!(
+        state.starts_with("- real: The real state (1d; 1 later note"),
+        "{brief}"
+    );
+    assert!(!state.contains("A compaction line"), "{brief}");
+    // A new state does not rewrite the compaction line.
+    let out = parsed(&ok(
+        &dir,
+        &[
+            "note",
+            "--kind",
+            "context",
+            "--id",
+            "new",
+            "--summary",
+            "New state",
+        ],
+    ));
+    assert_eq!(strs(out.get("retired")), vec!["real"]);
+}
+
+#[test]
+fn ready_counts_notes_in_folders() {
+    let dir = project("f1211-ready");
+    init(&dir);
+    for id in ["a", "b/c", "b/d", "e/f"] {
+        ok(
+            &dir,
+            &["note", "--kind", "finding", "--id", id, "--summary", id],
+        );
+    }
+    let ready = ok(&dir, &["ready"]);
+    assert!(ready.starts_with("4 notes,"), "{ready}");
 }

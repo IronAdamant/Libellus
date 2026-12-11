@@ -20,6 +20,25 @@ it. Nothing the brief shows as current may be overtaken without saying so.
   `a_new_state_retires_the_old_one_in_the_same_call`,
   `several_context_items_in_one_batch_take_no_slot_as_in_1_8` in
   `tests/field_1211.rs`.
+- **A compaction line is never a state.** Mem-Harness 0.2.0 to 0.11.0 send
+  the lines they save after a compaction as `context` items tagged
+  `from-compact`; one such item in a batch took the slot and retired the
+  real state, and several made the brief show the batch's last line as the
+  state. A `context` item tagged `from-compact` is now written as a
+  `finding` (tag kept), alone or in any batch, takes no slot, retires
+  nothing, and the reply has one `warnings` line. The brief never shows a
+  `context` note tagged `from-compact` as "Current state" (so 1.8-written
+  ones are harmless), and a new state does not retire them. The rule for two
+  or more untagged `context` items stays: it protects a caller that is not
+  a compaction and does no harm. Tests:
+  `compaction_lines_from_an_older_harness_never_take_the_state_slot`,
+  `a_from_compact_context_note_written_by_1_8_is_never_the_state`
+  (`tests/field_1211.rs`). The recorded test
+  `several_context_items_in_one_batch_take_no_slot_as_in_1_8` now sends
+  untagged items, on purpose: tagged ones are findings.
+- **`libellus ready` counts every note.** Ids with a slash (`a/b`) live in
+  folders and were not counted ("10 notes" with 21 in the store). Test:
+  `ready_counts_notes_in_folders`.
 - **`supersedes` on any note.** `libellus_note` (single, or per batch item)
   takes `supersedes: [ids]` and retires those notes after writing the new
   one. A retired note leaves the brief (state, findings, dead ends;
@@ -118,9 +137,12 @@ Upgrading: stores written by 1.8 read unchanged; the first `context` note
 written by 1.9 retires the older state notes of that agent. A `context` note
 now means "my state" when it is written alone or as the only `context` item
 of a batch. Mem-Harness 0.12.0 sends compaction lines as findings. Older
-Mem-Harness (0.11.0 and before) sends them as several `context` items in one
-batch; those are safe: a batch with two or more `context` items takes no
-state slot and retires nothing, exactly as in 1.8. A summary over 200
+Mem-Harness (0.11.0 and before, installed on other machines) tags those lines
+`from-compact` and sends them as `context` items: 1.9.0 is safe behind it,
+because a `context` item with that tag is recognised as a compaction line
+and written as a finding, never a state, whether one line or many; the brief
+also ignores such notes 1.8 wrote. A batch with two or more untagged
+`context` items takes no state slot and retires nothing, as in 1.8. A summary over 200
 characters is now kept with a warning; a caller that cut summaries itself
 can stop. `LIBELLUS_STATE_DAYS` defaults to 3; set it to 7 for the 1.8
 behaviour. The brief text has new lines (projects, old questions) and the

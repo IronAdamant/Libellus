@@ -238,7 +238,11 @@ libellus resolve --keep which-backoff
 
 The reply names what it retired (`retired`). Write one state per call: a
 batch with two or more `context` items takes no state slot and retires
-nothing. A summary over 200 characters
+nothing. A `context` item tagged `from-compact` (what Mem-Harness 0.11 and
+older saves after a compaction) is a compaction line, not a state: it is
+written as a `finding` with its tag, takes no slot and retires nothing, one
+or many, and the reply warns. The brief never shows such a note as the
+state, including ones 1.8 wrote. A summary over 200 characters
 is not refused: it is cut at the end of a word (`...`), the whole text opens
 the body, and the reply warns; a batch never lands partly for that.
 
@@ -560,10 +564,10 @@ when called. The brief changes: the state line carries its later-note count,
 a retired or old state is not shown as current, `LIBELLUS_STATE_DAYS` falls
 from 7 to 3, projects carry ages, and old open questions are listed apart.
 A state is one thing: a batch with two or more `context` items takes no state
-slot and retires nothing (as in 1.8, with a warning), so an older caller that
-saves several lines as `context` notes, such as Mem-Harness 0.11 and earlier,
-cannot retire the real state. Mem-Harness 0.12.0 sends those lines as
-findings.
+slot and retires nothing (as in 1.8, with a warning). A `context` item tagged
+`from-compact` is never a state, alone or in any batch: Mem-Harness 0.11.0
+and earlier tag their compaction lines so, so 1.9.0 is safe behind them (0.12.0
+sends the lines as findings). `libellus ready` counts notes in folders.
 
 1.8.0 reads a 1.7 store unchanged and writes no new frontmatter
 key, so 1.7 keeps reading what it writes. Two replies change: a note or
