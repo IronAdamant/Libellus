@@ -25,7 +25,7 @@ const PARAMS: &[Param] = &[
         name: "host",
         kind: Kind::Str,
         required: false,
-        doc: "cursor, claude or generic.",
+        doc: "cursor, claude, agy or generic.",
         choices: &[],
     },
 ];
@@ -109,6 +109,25 @@ pub fn claude_json(agent: &str) -> Value {
     )])
 }
 
+/// The JSON for AGY's `.agents/hooks.json` (or `~/.gemini/config/hooks.json`).
+pub fn agy_json(agent: &str) -> Value {
+    Value::obj(vec![(
+        "libellus",
+        Value::obj(vec![(
+            "SessionStart",
+            Value::Array(vec![Value::obj(vec![
+                ("type", Value::str("command")),
+                (
+                    "command",
+                    Value::str(format!(
+                        "libellus hook-run session-start --agent {agent} --host agy"
+                    )),
+                ),
+            ])]),
+        )]),
+    )])
+}
+
 fn snippet(agent: &str, host: &str) -> Result<String, String> {
     let cmd = format!("libellus brief --agent {agent}");
     let text = match host {
@@ -134,9 +153,17 @@ fn snippet(agent: &str, host: &str) -> Result<String, String> {
              # again (or call libellus_brief) and put the text into the session yourself.\n\
              {{\n  \"version\": 1,\n  \"hooks\": {{\n    \"sessionStart\": [\n      {{ \"command\": \"{cmd} --host cursor\" }}\n    ]\n  }}\n}}\n"
         ),
+        "agy" => format!(
+            "# Paste the JSON into .agents/hooks.json or ~/.gemini/config/hooks.json.\n\
+             # SessionStart runs when a conversation starts, reads workspace cwd from AGY stdin,\n\
+             # and prints {{\"injectSteps\": [...]}} with the same brief as `{cmd}`.\n\
+             # After /compact, call libellus_brief directly.\n\
+             {}\n",
+            pretty(&agy_json(agent), 0)
+        ),
         other => {
             return Err(format!(
-                "unknown host \"{other}\" (use cursor, claude or generic)"
+                "unknown host \"{other}\" (use cursor, claude, agy or generic)"
             ))
         }
     };
@@ -222,6 +249,39 @@ fn brief_text(agent: &str) -> Result<String, String> {
         .to_string())
 }
 
+fn agy_output(text: &str) -> String {
+    let v = Value::obj(vec![(
+        "injectSteps",
+        Value::Array(vec![Value::obj(vec![(
+            "systemMessage",
+            Value::obj(vec![("systemMessage", Value::str(text))]),
+        )])]),
+    )]);
+    format!("{}\n", v.to_json())
+}
+
+fn apply_agy_cwd(stdin: &str) -> bool {
+    let Ok(doc) = json::parse(stdin.trim()) else {
+        return false;
+    };
+    let is_agy = doc.get("hookEventName").is_some() || doc.get("conversationId").is_some();
+    if let Some(cwd) = doc
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            doc.get("workspacePaths")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+    {
+        let _ = std::env::set_current_dir(cwd);
+    }
+    is_agy
+}
+
 /// What a hook-run prints, from its arguments and the hook's stdin. `Err`
 /// is a message for stderr; the hook still exits 0 so a broken store or bad
 /// input never stops the session.
@@ -231,13 +291,26 @@ pub fn hook_output(argv: &[String], stdin: &str) -> Result<String, String> {
     };
     match event.as_str() {
         "session-start" => {
-            let parsed = crate::cli::parse_flags(&PARAMS[..1], &argv[1..])?;
+            let parsed = crate::cli::parse_flags(PARAMS, &argv[1..])?;
+            let host = parsed
+                .get("host")
+                .and_then(Value::as_str)
+                .unwrap_or("claude");
+            let agy = host == "agy" || apply_agy_cwd(stdin);
+            if host == "agy" {
+                apply_agy_cwd(stdin);
+            }
             let agent = match parsed.get("agent").and_then(Value::as_str) {
                 Some(a) => a.to_string(),
                 None => env_agent().ok_or("hook-run session-start needs --agent")?,
             };
             check_agent(&agent)?;
-            Ok(output("SessionStart", &brief_text(&agent)?))
+            match brief_text(&agent) {
+                Ok(text) if agy => Ok(agy_output(&text)),
+                Ok(text) => Ok(output("SessionStart", &text)),
+                Err(_) if agy => Ok("{}\n".to_string()),
+                Err(e) => Err(e),
+            }
         }
         "subagent-start" => {
             if argv.len() > 1 {
@@ -273,7 +346,8 @@ pub fn hook_output(argv: &[String], stdin: &str) -> Result<String, String> {
 /// `libellus hook-run ...`. Always exits 0.
 pub fn run(argv: &[String]) -> i32 {
     let mut input = String::new();
-    let wants_stdin = argv.first().is_some_and(|e| e == "subagent-start");
+    let wants_stdin = argv.first().is_some_and(|e| e == "subagent-start")
+        || argv.iter().any(|a| a == "agy" || a == "--host=agy");
     if wants_stdin {
         let mut limited = std::io::stdin().lock().take(1_048_576);
         if let Err(e) = limited.read_to_string(&mut input) {
