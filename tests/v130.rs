@@ -140,13 +140,21 @@ fn a_batch_of_notes_writes_the_good_items_and_names_each_refused_one() {
         r#"[{{"kind":"finding","summary":"fine"}},{{"kind":"rumour","summary":"x"}},{{"kind":"finding","summary":7}},{{"kind":"finding","summary":"{long}"}},{{"kind":"finding","summary":"y","id":"put"}},{{"kind":"finding","summary":"z","evidence":["no pointer"]}},{{"kind":"finding","summary":"dup","id":"same"}},{{"kind":"finding","summary":"dup","id":"same"}},{{"kind":"finding","summary":"a","colour":"red"}}]"#
     );
     let raw = ok(&cli(&dir, &["note", "--notes", &batch]));
+    // 1.9.0: a summary over 200 characters is kept, cut at a word, with a
+    // warning; it is no longer a refusal.
     assert!(
-        raw.starts_with(r#"{"partial":"wrote 2 of 9 notes; 7 refused and NOT written"#),
+        raw.starts_with(r#"{"partial":"wrote 3 of 9 notes; 6 refused and NOT written"#),
         "{raw}"
     );
     let out = parsed(&raw);
-    assert_eq!(out.get("written").and_then(Value::as_u64), Some(2));
-    assert_eq!(strs(out.get("ids")), vec!["fine", "same"]);
+    assert_eq!(out.get("written").and_then(Value::as_u64), Some(3));
+    assert_eq!(strs(out.get("ids"))[0], "fine");
+    assert_eq!(strs(out.get("ids"))[2], "same");
+    let warning = strs(out.get("warnings"));
+    assert_eq!(
+        warning,
+        vec!["notes[3]: summary was 235 characters, over 200: cut at a word end; the whole text opens the body"]
+    );
     let refused = out.get("refused").and_then(Value::as_array).unwrap();
     let field = |i: usize, k: &str| {
         refused[i]
@@ -155,7 +163,7 @@ fn a_batch_of_notes_writes_the_good_items_and_names_each_refused_one() {
             .unwrap_or_default()
     };
     let indexes: Vec<String> = (0..refused.len()).map(|i| field(i, "index")).collect();
-    assert_eq!(indexes, ["1", "2", "3", "4", "5", "7", "8"]);
+    assert_eq!(indexes, ["1", "2", "4", "5", "7", "8"]);
     assert!(
         field(0, "reason").starts_with("kind must be one of"),
         "{raw}"
@@ -164,23 +172,17 @@ fn a_batch_of_notes_writes_the_good_items_and_names_each_refused_one() {
         field(1, "reason").contains("summary must be a string"),
         "{raw}"
     );
-    assert_eq!(field(2, "start"), "The owner noted Vigil needs review...");
-    assert_eq!(
-        field(2, "reason"),
-        "summary is longer than 200 characters (235); put the detail in the body"
-    );
-    assert_eq!(field(2, "limit"), "200");
     assert!(
-        field(3, "reason").contains("note \"put\" already exists"),
+        field(2, "reason").contains("note \"put\" already exists"),
         "{raw}"
     );
-    assert!(field(4, "reason").contains("bad evidence pointer"), "{raw}");
+    assert!(field(3, "reason").contains("bad evidence pointer"), "{raw}");
     assert!(
-        field(5, "reason").contains("id \"same\" appears twice"),
+        field(4, "reason").contains("id \"same\" appears twice"),
         "{raw}"
     );
     assert!(
-        field(6, "reason").contains("unknown key(s) colour"),
+        field(5, "reason").contains("unknown key(s) colour"),
         "{raw}"
     );
     assert!(refused[0].get("limit").is_none(), "{raw}");
@@ -731,6 +733,8 @@ fn the_brief_lists_my_open_tasks_with_paths() {
             "- [~] proj > api > add-route: Add route",
             "- [!] proj > api > wait-for-keys: Wait for keys",
             "- [ ] proj > api > write-tests: Write tests",
+            // 1.9.0: each project with its open count and age.
+            "- project proj: Proj, 6 open",
             "- board: 4 todo, 2 doing, 1 blocked, 1 done, 0 dropped, 0 archived projects",
         ],
         "{brief}"

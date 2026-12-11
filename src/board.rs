@@ -479,6 +479,57 @@ impl Board {
     pub fn max_seq(&self) -> u64 {
         self.tasks.values().map(|t| t.seq).max().unwrap_or(0)
     }
+
+    /// Each project in tree order with its last change anywhere in it and
+    /// its open tasks (the project itself not counted).
+    pub fn projects(&self) -> Vec<Project<'_>> {
+        self.roots()
+            .iter()
+            .filter_map(|r| self.get(r))
+            .map(|t| {
+                let mut changed = t.updated.as_str();
+                let mut open = 0;
+                for d in self.descendants(&t.id) {
+                    if let Some(dt) = self.get(&d) {
+                        if dt.updated.as_str() > changed {
+                            changed = dt.updated.as_str();
+                        }
+                        if is_open(&dt.status) {
+                            open += 1;
+                        }
+                    }
+                }
+                Project {
+                    task: t,
+                    changed,
+                    open,
+                }
+            })
+            .collect()
+    }
+}
+
+/// A project and how recently anything in it changed.
+pub struct Project<'a> {
+    pub task: &'a Task,
+    /// The newest `updated` time in the project.
+    pub changed: &'a str,
+    pub open: usize,
+}
+
+impl Project<'_> {
+    /// True when nothing in it changed for `days` days or more.
+    pub fn stale(&self, now: i64, days: u64) -> bool {
+        crate::age::secs_since(self.changed, now)
+            .is_some_and(|s| s >= days as i64 * crate::age::DAY)
+    }
+}
+
+/// The calls that replace or close a possibly stale project.
+pub fn stale_project_calls(id: &str) -> String {
+    format!(
+        "Replace its list: libellus_plan replace={id} outline=\"- [ ] first task\\n- [ ] next\"; or close it: libellus_plan ops=[{{\"set\":{{\"id\":\"{id}\",\"status\":\"dropped\"}}}}]."
+    )
 }
 
 #[derive(Default, Clone, Copy)]

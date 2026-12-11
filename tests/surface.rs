@@ -10,8 +10,10 @@ use libellus::json::{self, Value};
 /// 1.5.0 raised this from 8,500 for the spend feed (cache, context, key, at),
 /// the meter reading, the board's waits_on and read-only hints: about 800 bytes.
 /// 1.6.0 raised it from 9,200 for stamps (ref, stamp, drifted, source): about
-/// 100 bytes.
-const TOOLS_BUDGET: usize = 9_300;
+/// 100 bytes. 1.9.0 raised it from 9,300 for what closes stale state: note
+/// lane and supersedes (single and batch), resolve lane and keep, plan
+/// replace: about 600 bytes.
+const TOOLS_BUDGET: usize = 9_900;
 /// Most bytes for the `instructions` string.
 const INSTRUCTIONS_BUDGET: usize = 600;
 

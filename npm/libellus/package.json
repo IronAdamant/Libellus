@@ -1,6 +1,6 @@
 {
   "name": "@iron_adamant/libellus",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "description": "Launcher for the Libellus binary: a private notepad, token ledger and shared task board for AI agents. The Rust build has no npm dependencies.",
   "license": "MIT",
   "repository": {
@@ -16,11 +16,11 @@
     "bin"
   ],
   "optionalDependencies": {
-    "@iron_adamant/libellus-linux-x64": "1.8.0",
-    "@iron_adamant/libellus-linux-arm64": "1.8.0",
-    "@iron_adamant/libellus-darwin-x64": "1.8.0",
-    "@iron_adamant/libellus-darwin-arm64": "1.8.0",
-    "@iron_adamant/libellus-windows-x64": "1.8.0"
+    "@iron_adamant/libellus-linux-x64": "1.9.0",
+    "@iron_adamant/libellus-linux-arm64": "1.9.0",
+    "@iron_adamant/libellus-darwin-x64": "1.9.0",
+    "@iron_adamant/libellus-darwin-arm64": "1.9.0",
+    "@iron_adamant/libellus-windows-x64": "1.9.0"
   },
   "engines": {
     "node": ">=18"

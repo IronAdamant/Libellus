@@ -354,6 +354,8 @@ mod tests {
             promoted: None,
             seq: None,
             superseded: false,
+            lane: None,
+            renewed: None,
             body: String::new(),
             stamp: None,
             drifted: false,

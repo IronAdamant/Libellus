@@ -9,13 +9,19 @@
 //! returns the rest. A ledger that cannot be read does not blank the notes:
 //! costs are zero and `ledger_error` says why.
 //!
-//! The brief also points at stale state: a state note older than the newest
-//! decision says so, one past `LIBELLUS_STATE_DAYS` is left out with one
-//! line naming it, and a `doing` task unchanged for `LIBELLUS_DOING_DAYS` is
-//! marked stale. Open questions that look alike fold into one line, and an
-//! open question that a newer decision looks like it answers is listed under
-//! "Looks answered" with the ready `libellus_resolve` call. Both are
-//! suggestions: the brief never writes.
+//! The brief never shows old things as current. The state line is the
+//! agent's newest `context` note, with its age and, when the agent wrote
+//! notes after it, how many "may overtake it" and the call that writes a
+//! fresh one, in the same line. A state retired by a later note, or older
+//! than `LIBELLUS_STATE_DAYS`, is not shown: one line names it. A `doing`
+//! task unchanged for `LIBELLUS_DOING_DAYS` is marked stale; a project with
+//! no change for `LIBELLUS_PROJECT_DAYS` is shown as possibly stale, not as
+//! work. Open questions not asked or kept for `LIBELLUS_QUESTION_DAYS` are
+//! counted apart and put back to their author: answer, drop or keep. Open
+//! questions that look alike fold into one line, and an open question that
+//! a newer decision looks like it answers is listed under "Looks answered"
+//! with the ready `libellus_resolve` call. All are suggestions: the brief
+//! never writes.
 
 use crate::age::{self, Settings};
 use crate::json::Value;
@@ -149,6 +155,12 @@ pub fn run(a: &Args) -> Result<Value, String> {
     text.push_str(&out.next);
 
     let (open_groups, open_total) = view.open_page(shown);
+    let old_questions: Vec<Value> = view
+        .old_open
+        .iter()
+        .take(shown)
+        .map(|n| note_json(n))
+        .collect();
     let decisions = newest(&view.decisions, shown);
     let replaced = newest(&view.replaced, shown);
     let dead_ends = newest(&view.dead_ends, shown);
@@ -165,6 +177,11 @@ pub fn run(a: &Args) -> Result<Value, String> {
         (
             "open_questions_total".to_string(),
             Value::uint(open_total as u64),
+        ),
+        ("old_questions".to_string(), Value::Array(old_questions)),
+        (
+            "old_questions_total".to_string(),
+            Value::uint(view.old_open.len() as u64),
         ),
         ("recent_decisions".to_string(), notes_json(&decisions)),
         ("replaced_decisions".to_string(), notes_json(&replaced)),
@@ -189,14 +206,22 @@ pub fn run(a: &Args) -> Result<Value, String> {
             Value::String(crate::tool::localize(&text)),
         ),
     ];
-    if let State::Dropped(n) = view.state {
-        pairs.push((
-            "state_left_out".to_string(),
-            Value::obj(vec![
-                ("id", Value::str(&n.id)),
-                ("created", Value::str(&n.created)),
-            ]),
-        ));
+    match view.state {
+        State::Dropped(n) | State::Retired(n) => {
+            let key = if matches!(view.state, State::Retired(_)) {
+                "state_retired"
+            } else {
+                "state_left_out"
+            };
+            pairs.push((
+                key.to_string(),
+                Value::obj(vec![
+                    ("id", Value::str(&n.id)),
+                    ("created", Value::str(&n.created)),
+                ]),
+            ));
+        }
+        State::None | State::Shown(_) => {}
     }
     if !view.answered.is_empty() {
         pairs.push((
@@ -272,15 +297,22 @@ enum State<'a> {
     Shown(&'a Note),
     /// Older than `LIBELLUS_STATE_DAYS`: named, not shown.
     Dropped(&'a Note),
+    /// Retired by a later note (`supersedes`): named, not shown.
+    Retired(&'a Note),
 }
 
 /// The notes sorted into what the brief shows, newest first, with the
 /// likeness and staleness worked out once.
 struct View<'a> {
     notes: &'a [Note],
-    /// Open questions, grouped by likeness: the newest of a group first.
+    /// Fresh open questions, grouped by likeness: the newest of a group first.
     open: Vec<Vec<&'a Note>>,
+    /// Every open question, fresh and old.
     open_total: usize,
+    fresh_total: usize,
+    /// Open questions not asked or kept for `LIBELLUS_QUESTION_DAYS`,
+    /// longest waiting first.
+    old_open: Vec<&'a Note>,
     decisions: Vec<&'a Note>,
     replaced: Vec<&'a Note>,
     dead_ends: Vec<&'a Note>,
@@ -288,6 +320,8 @@ struct View<'a> {
     state: State<'a>,
     /// The newest decision, when the shown state note is a day or more older.
     state_behind: Option<&'a Note>,
+    /// Notes the agent wrote after the shown state note.
+    later: usize,
     /// (open question, the newer decision that looks like its answer).
     answered: Vec<(&'a Note, &'a Note)>,
     now: i64,
@@ -301,10 +335,22 @@ impl<'a> View<'a> {
         let open = pick(&|n| n.kind == "question" && n.status == "open");
         let decisions = pick(&|n| n.kind == "decision" && !n.superseded);
         let open_total = open.len();
-        let mut state = match notes.iter().rev().find(|n| n.kind == "context") {
+        let question_limit = settings.question_days as i64 * age::DAY;
+        let (mut old_open, open): (Vec<&Note>, Vec<&Note>) = open
+            .into_iter()
+            .partition(|n| age::secs_since(asked(n), now).is_some_and(|s| s > question_limit));
+        old_open.reverse();
+        old_open.sort_by_key(|n| crate::fsx::epoch_of(asked(n)).unwrap_or(i64::MIN));
+        let fresh_total = open.len();
+        let at = notes.iter().rposition(|n| n.kind == "context");
+        let mut state = match at.map(|i| &notes[i]) {
+            Some(n) if n.superseded => State::Retired(n),
             Some(n) => State::Shown(n),
             None => State::None,
         };
+        let later = at.map_or(0, |i| {
+            notes[i + 1..].iter().filter(|n| !n.superseded).count()
+        });
         let mut state_behind = None;
         if let State::Shown(n) = state {
             let limit = settings.state_days as i64 * age::DAY;
@@ -319,17 +365,21 @@ impl<'a> View<'a> {
                 }
             }
         }
-        let answered = looks_answered(notes, &open, &decisions);
+        let all_open = pick(&|n| n.kind == "question" && n.status == "open");
+        let answered = looks_answered(notes, &all_open, &decisions);
         View {
             notes,
             open: fold(open),
             open_total,
+            fresh_total,
+            old_open,
             replaced: pick(&|n| n.kind == "decision" && n.superseded),
-            dead_ends: pick(&|n| n.kind == "dead-end"),
-            findings: pick(&|n| n.kind == "finding"),
+            dead_ends: pick(&|n| n.kind == "dead-end" && !n.superseded),
+            findings: pick(&|n| n.kind == "finding" && !n.superseded),
             decisions,
             state,
             state_behind,
+            later,
             answered,
             now,
         }
@@ -369,9 +419,17 @@ impl<'a> View<'a> {
             if let Some(d) = self.state_behind {
                 pairs.push(("older_than_decision".to_string(), Value::str(&d.id)));
             }
+            if self.later > 0 {
+                pairs.push(("later_notes".to_string(), Value::uint(self.later as u64)));
+            }
         }
         value
     }
+}
+
+/// When an open question was last asked: kept (`renewed`), else written.
+fn asked(n: &Note) -> &str {
+    n.renewed.as_deref().unwrap_or(&n.created)
 }
 
 /// Group open questions (newest first) by likeness: each joins the first
@@ -466,8 +524,13 @@ fn compose(p: &Parts, max: usize, shrunk: bool) -> Composed {
     let mut text = format!("# Libellus brief for {}\n\n## Current state\n", p.agent);
     match v.state {
         State::Shown(note) => {
+            let overtaken = match v.later {
+                0 => String::new(),
+                1 => "; 1 later note may overtake it. Write a fresh state: libellus_note --kind context".to_string(),
+                n => format!("; {n} later notes may overtake it. Write a fresh state: libellus_note --kind context"),
+            };
             text.push_str(&format!(
-                "- {}: {} ({})\n",
+                "- {}: {} ({}{overtaken})\n",
                 note.id,
                 note.summary,
                 v.age(note)
@@ -484,13 +547,6 @@ fn compose(p: &Parts, max: usize, shrunk: bool) -> Composed {
                     ));
                 }
             }
-            if let Some(d) = v.state_behind {
-                text.push_str(&format!(
-                    "  This state is older than the newest decision ({}, {}). Write a fresh one: libellus_note --kind context.\n",
-                    d.id,
-                    v.age(d)
-                ));
-            }
         }
         State::Dropped(note) => {
             text.push_str(&format!(
@@ -498,6 +554,14 @@ fn compose(p: &Parts, max: usize, shrunk: bool) -> Composed {
                 note.id,
                 v.age(note),
                 p.settings.state_days,
+                note.id
+            ));
+        }
+        State::Retired(note) => {
+            text.push_str(&format!(
+                "- none current: the last state note, {}, was retired by a later note ({} old). Read it with libellus_get --id {}; write a fresh state with libellus_note --kind context.\n",
+                note.id,
+                v.age(note),
                 note.id
             ));
         }
@@ -510,14 +574,7 @@ fn compose(p: &Parts, max: usize, shrunk: bool) -> Composed {
     let mut board_open_mine = 0;
     match p.board {
         Some(Ok((live, archived))) => {
-            let sec = crate::board_view::section(
-                live,
-                *archived,
-                p.agent,
-                max,
-                p.now,
-                p.settings.doing_days,
-            );
+            let sec = crate::board_view::section(live, *archived, p.agent, max, p.now, p.settings);
             text.push_str(&sec.text);
             text.push('\n');
             truncated |= sec.truncated;
@@ -529,18 +586,30 @@ fn compose(p: &Parts, max: usize, shrunk: bool) -> Composed {
     }
 
     let (groups, open_total) = v.open_page(max);
+    let fresh_total = v.fresh_total;
+    let old_total = v.old_open.len();
+    let days = p.settings.question_days;
     let covered: usize = groups.iter().map(Vec::len).sum();
-    if covered < open_total {
-        truncated = true;
-        text.push_str(&format!(
-            "## Open questions ({open_total}, showing {covered})\n"
-        ));
+    let count = if old_total == 0 {
+        format!("{fresh_total}")
     } else {
-        text.push_str(&format!("## Open questions ({open_total})\n"));
+        format!("{fresh_total} fresh, {old_total} over {days}d")
+    };
+    if covered < fresh_total {
+        truncated = true;
+        text.push_str(&format!("## Open questions ({count}, showing {covered})\n"));
+    } else {
+        text.push_str(&format!("## Open questions ({count})\n"));
     }
     for group in groups {
         let head = group[0];
-        let mut line = format!("- {}: {} ({})", head.id, head.summary, v.age(head));
+        let mut line = format!(
+            "- {}: {}{} ({})",
+            head.id,
+            head.summary,
+            lane_tag(head),
+            v.age(head)
+        );
         if group.len() > 1 {
             let ids: Vec<&str> = group[1..]
                 .iter()
@@ -562,11 +631,49 @@ fn compose(p: &Parts, max: usize, shrunk: bool) -> Composed {
         text.push_str(&line);
         text.push('\n');
     }
-    if covered < open_total {
+    if covered < fresh_total {
         text.push_str(&format!(
-            "Showing the newest {covered} of {open_total}. {} older questions omitted.\n",
-            open_total - covered
+            "Showing the newest {covered} of {fresh_total}. {} older questions omitted.\n",
+            fresh_total - covered
         ));
+    }
+    if old_total > 0 {
+        let shown: Vec<&Note> = v.old_open.iter().take(max).copied().collect();
+        text.push_str(&format!(
+            "\n## Old questions ({old_total}, not asked for {days}d): answer, drop or keep each\n"
+        ));
+        for q in &shown {
+            let kept = q
+                .renewed
+                .as_deref()
+                .map(|r| format!(", kept {} ago", age::of(r, v.now)))
+                .unwrap_or_default();
+            text.push_str(&format!(
+                "- {}: {}{} ({}{kept})\n",
+                q.id,
+                q.summary,
+                lane_tag(q),
+                v.age(q)
+            ));
+        }
+        if old_total > shown.len() {
+            truncated = true;
+            text.push_str(&format!(
+                "Showing the {} longest waiting of {old_total}.\n",
+                shown.len()
+            ));
+        }
+        if let Some(q) = shown.first() {
+            let id = q.id.as_str();
+            text.push_str(&format!(
+            "Answer or drop: libellus_resolve items=[{{\"id\":\"{id}\",\"outcome\":\"<the answer, or Dropped: why>\"}}]. Keep (asked again in {days}d): libellus_resolve keep=[\"{id}\"].\n"
+        ));
+            if let Some(lane) = v.old_open.iter().find_map(|q| q.lane.as_deref()) {
+                text.push_str(&format!(
+                    "A finished lane closes all its questions: libellus_resolve lane={lane}.\n"
+                ));
+            }
+        }
     }
     let answered_cap = max.min(ANSWERED_LINES);
     if answered_cap > 0 && !v.answered.is_empty() {
@@ -808,6 +915,14 @@ fn groups_json(groups: &[Vec<&Note>]) -> Value {
     )
 }
 
+/// ` [lane x]` for a note that has a lane.
+fn lane_tag(n: &Note) -> String {
+    n.lane
+        .as_deref()
+        .map(|l| format!(" [lane {l}]"))
+        .unwrap_or_default()
+}
+
 fn note_json(note: &Note) -> Value {
     let mut pairs = vec![
         ("id", Value::str(&note.id)),
@@ -830,6 +945,12 @@ fn note_json(note: &Note) -> Value {
     }
     if let Some(promoted) = &note.promoted {
         pairs.push(("promoted", Value::str(promoted)));
+    }
+    if let Some(lane) = &note.lane {
+        pairs.push(("lane", Value::str(lane)));
+    }
+    if let Some(renewed) = &note.renewed {
+        pairs.push(("renewed", Value::str(renewed)));
     }
     Value::obj(pairs)
 }
@@ -875,6 +996,8 @@ mod tests {
             promoted: None,
             seq: Some(seq),
             superseded: false,
+            lane: None,
+            renewed: None,
             body: String::new(),
             stamp: None,
             drifted: false,
@@ -901,6 +1024,15 @@ mod tests {
         };
         let c = compose(&parts, max, false);
         format!("{}{}", c.text, c.next)
+    }
+
+    /// The 1.8 limits: a week for state, no old questions in these tests.
+    fn week() -> Settings {
+        Settings {
+            state_days: 7,
+            question_days: 30,
+            ..Settings::default()
+        }
     }
 
     #[test]
@@ -942,12 +1074,12 @@ mod tests {
                 "2026-12-09T11:30:00Z",
             ),
         ];
-        let t = text_of(&notes, Settings::default(), 5);
-        assert!(t.contains("- where: On the retry branch (4d)\n"), "{t}");
+        let t = text_of(&notes, week(), 5);
         assert!(
-            t.contains("This state is older than the newest decision (use-queue, 30m). Write a fresh one: libellus_note --kind context."),
+            t.contains("- where: On the retry branch (4d; 4 later notes may overtake it. Write a fresh state: libellus_note --kind context)\n"),
             "{t}"
         );
+        assert!(!t.contains("older than the newest decision"), "{t}");
         assert!(t.contains("- q1: Does PUT retry? (3d)\n"), "{t}");
         assert!(t.contains("- dead: Global middleware (2d)\n"), "{t}");
         assert!(t.contains("- f1: POST is retried (3h)\n"), "{t}");
@@ -970,7 +1102,8 @@ mod tests {
             ),
         ];
         let t = text_of(&fresh, Settings::default(), 5);
-        assert!(!t.contains("older than the newest decision"), "{t}");
+        assert!(t.contains("- where: On the retry branch (4h)\n"), "{t}");
+        assert!(!t.contains("overtake"), "{t}");
     }
 
     #[test]
@@ -985,12 +1118,12 @@ mod tests {
         let t = text_of(&notes, Settings::default(), 5);
         assert!(!t.contains("On the retry branch"), "{t}");
         assert!(
-            t.contains("- none shown: the newest state note, where, is 10d old, over 7d (LIBELLUS_STATE_DAYS). Read it with libellus_get --id where; write a fresh one with libellus_note --kind context.\n"),
+            t.contains("- none shown: the newest state note, where, is 10d old, over 3d (LIBELLUS_STATE_DAYS). Read it with libellus_get --id where; write a fresh one with libellus_note --kind context.\n"),
             "{t}"
         );
         let wide = Settings {
             state_days: 14,
-            doing_days: 3,
+            ..Settings::default()
         };
         let t = text_of(&notes, wide, 5);
         assert!(t.contains("- where: On the retry branch (10d)"), "{t}");
@@ -1038,7 +1171,7 @@ mod tests {
                 "2026-12-08T12:00:00Z",
             ),
         ];
-        let t = text_of(&notes, Settings::default(), 5);
+        let t = text_of(&notes, week(), 5);
         assert!(t.contains("## Open questions (3)\n"), "{t}");
         assert!(
             t.contains("- vigil-b: The owner noted Vigil needs review; should it be done before release? (1d) [+1 similar: vigil-a]\n"),
@@ -1102,7 +1235,7 @@ mod tests {
         ];
         let mut sorted = notes.clone();
         sorted.sort_by_key(|n| n.seq);
-        let t = text_of(&sorted, Settings::default(), 5);
+        let t = text_of(&sorted, week(), 5);
         assert!(t.contains("## Looks answered (2)\n"), "{t}");
         assert!(
             t.contains("- q-retry (5d): decision rename (1d) Keep the 1.4.1 retry\n"),
@@ -1119,6 +1252,105 @@ mod tests {
         assert!(!t.contains("- q-old ("), "{t}");
         // Still open: the brief only suggests.
         assert!(t.contains("## Open questions (3)"), "{t}");
+    }
+
+    #[test]
+    fn a_retired_state_is_named_not_shown_and_retired_notes_leave_the_brief() {
+        let mut old = n(
+            1,
+            "where",
+            "context",
+            "NOT approved. Delete nothing",
+            "2026-12-09T08:00:00Z",
+        );
+        old.superseded = true;
+        let mut gone = n(2, "f-old", "finding", "Old finding", "2026-12-09T08:30:00Z");
+        gone.superseded = true;
+        let notes = vec![
+            old,
+            gone,
+            n(
+                3,
+                "approved",
+                "decision",
+                "Deletion approved and done",
+                "2026-12-09T09:00:00Z",
+            ),
+        ];
+        let t = text_of(&notes, Settings::default(), 5);
+        assert!(!t.contains("Delete nothing"), "{t}");
+        assert!(!t.contains("Old finding"), "{t}");
+        assert!(
+            t.contains("- none current: the last state note, where, was retired by a later note (4h old). Read it with libellus_get --id where; write a fresh state with libellus_note --kind context.\n"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn old_questions_are_counted_apart_and_put_back_to_their_author() {
+        let mut kept = n(
+            1,
+            "q-kept",
+            "question",
+            "Is the cache warm?",
+            "2026-11-20T12:00:00Z",
+        );
+        kept.renewed = Some("2026-12-08T12:00:00Z".into());
+        let mut laned = n(
+            2,
+            "q-lane",
+            "question",
+            "Which port for lane two?",
+            "2026-12-01T12:00:00Z",
+        );
+        laned.lane = Some("lane-2".into());
+        let notes = vec![
+            kept,
+            laned,
+            n(
+                3,
+                "q-old",
+                "question",
+                "Should the hub keep locks?",
+                "2026-12-02T12:00:00Z",
+            ),
+            n(
+                4,
+                "q-new",
+                "question",
+                "Does PUT retry?",
+                "2026-12-09T10:00:00Z",
+            ),
+        ];
+        let t = text_of(&notes, Settings::default(), 5);
+        assert!(
+            t.contains("## Open questions (2 fresh, 2 over 3d)\n"),
+            "{t}"
+        );
+        assert!(t.contains("- q-new: Does PUT retry? (2h)\n"), "{t}");
+        assert!(t.contains("- q-kept: Is the cache warm? (19d)\n"), "{t}");
+        let old = t
+            .split("## Old questions (2, not asked for 3d): answer, drop or keep each\n")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{t}"));
+        assert!(
+            old.starts_with("- q-lane: Which port for lane two? [lane lane-2] (8d)\n- q-old: Should the hub keep locks? (7d)\n"),
+            "{t}"
+        );
+        assert!(
+            old.contains(r#"Answer or drop: libellus_resolve items=[{"id":"q-lane","outcome":"<the answer, or Dropped: why>"}]. Keep (asked again in 3d): libellus_resolve keep=["q-lane"]."#),
+            "{t}"
+        );
+        assert!(
+            old.contains(
+                "A finished lane closes all its questions: libellus_resolve lane=lane-2.\n"
+            ),
+            "{t}"
+        );
+        // Nothing old: the 1.8 heading.
+        let t = text_of(&notes[3..], Settings::default(), 5);
+        assert!(t.contains("## Open questions (1)\n"), "{t}");
+        assert!(!t.contains("## Old questions"), "{t}");
     }
 
     #[test]

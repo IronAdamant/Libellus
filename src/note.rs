@@ -27,6 +27,8 @@ const KEYS: &[&str] = &[
     "evidence",
     "tags",
     "promoted",
+    "lane",
+    "renewed",
     "stamp",
 ];
 /// Largest note file we will read. A short note is far smaller than this.
@@ -50,8 +52,16 @@ pub struct Note {
     pub promoted: Option<String>,
     /// Monotonic per agent. Absent on notes written before 1.2.0.
     pub seq: Option<u64>,
-    /// Set when a resolved note was marked replaced.
+    /// Set when a resolved note was marked replaced: resolved with
+    /// supersede, named in a later note's `supersedes`, or an older state
+    /// note retired by a newer one. It leaves the brief; `get` still reads it.
     pub superseded: bool,
+    /// The lane (or scope) the note belongs to; `libellus_resolve lane`
+    /// closes a lane's open questions in one call. Added in 1.9.0.
+    pub lane: Option<String>,
+    /// When an open question was last kept (asked again). Its age for the
+    /// brief's "answer, drop or keep" starts here. Added in 1.9.0.
+    pub renewed: Option<String>,
     pub body: String,
     /// The stored `stamp` (`sha256-c1:...`). Absent on notes written before
     /// 1.6.0 until their next write.
@@ -163,6 +173,38 @@ pub fn validate_summary(s: &str) -> Result<(), String> {
     validate_line("summary", s, true)
 }
 
+/// A summary over `MAX_SUMMARY` characters, kept: the summary cut at the
+/// end of a word with `...`, and the whole text as the body's first
+/// paragraph, so nothing is lost. `None` when it fits.
+pub fn fit_summary(summary: &str, body: &str) -> Option<(String, String)> {
+    let count = summary.chars().count();
+    if count <= MAX_SUMMARY {
+        return None;
+    }
+    let room = MAX_SUMMARY - 3;
+    let head: String = summary.chars().take(room).collect();
+    let inside_word = summary
+        .chars()
+        .nth(room)
+        .is_some_and(|c| !c.is_whitespace());
+    let cut = match head.rfind(char::is_whitespace) {
+        Some(i) if inside_word && head[..i].chars().count() >= room / 2 => &head[..i],
+        _ => head.as_str(),
+    };
+    let cut = cut.trim_end().trim_end_matches([',', ';', ':']).trim_end();
+    let body = if body.trim().is_empty() {
+        summary.to_string()
+    } else {
+        format!("{summary}\n\n{body}")
+    };
+    Some((format!("{cut}..."), body))
+}
+
+/// A summary's checks other than its length, which `fit_summary` handles.
+pub fn validate_summary_shape(s: &str) -> Result<(), String> {
+    check_line("summary", s, None)
+}
+
 /// A one-line outcome appended by `libellus_resolve`. Same limits as a summary.
 pub fn validate_outcome(s: &str) -> Result<(), String> {
     validate_line("outcome", s, false)
@@ -177,6 +219,11 @@ pub fn marks_replaced(outcome: &str) -> bool {
 }
 
 fn validate_line(label: &str, s: &str, suggest_body: bool) -> Result<(), String> {
+    check_line(label, s, Some(suggest_body))
+}
+
+/// One line's checks; the length only when `max` says how to word it.
+fn check_line(label: &str, s: &str, length: Option<bool>) -> Result<(), String> {
     if s.trim().is_empty() {
         return Err(format!("{label} is empty"));
     }
@@ -187,7 +234,7 @@ fn validate_line(label: &str, s: &str, suggest_body: bool) -> Result<(), String>
         return Err(format!("{label} contains a control character"));
     }
     let count = s.chars().count();
-    if count > MAX_SUMMARY {
+    if let Some(suggest_body) = length.filter(|_| count > MAX_SUMMARY) {
         let extra = if suggest_body {
             "; put the detail in the body"
         } else {
@@ -298,6 +345,12 @@ impl Note {
         }
         if let Some(p) = &self.promoted {
             fm.push(("promoted", format!("promoted: {p}\n")));
+        }
+        if let Some(l) = &self.lane {
+            fm.push(("lane", format!("lane: {l}\n")));
+        }
+        if let Some(r) = &self.renewed {
+            fm.push(("renewed", format!("renewed: {r}\n")));
         }
         let mut s = String::from("---\n");
         s.push_str(&weave(&fm, &self.extra));
@@ -425,6 +478,18 @@ impl Note {
             Some(v) if v == "true" => true,
             Some(v) => return Err(format!("superseded \"{v}\" is not true")),
         };
+        let lane = get("lane").filter(|v| !v.is_empty());
+        if let Some(l) = &lane {
+            if !fsx::valid_slug(l) {
+                return Err(format!("lane \"{}\" is not a slug", fsx::clip(l, 60)));
+            }
+        }
+        let renewed = get("renewed").filter(|v| !v.is_empty());
+        if let Some(r) = &renewed {
+            if !fsx::valid_timestamp(r) {
+                return Err(format!("renewed \"{r}\" is not YYYY-MM-DDTHH:MM:SSZ"));
+            }
+        }
         let (stamp, drifted) = match (get("stamp"), stamp_line) {
             (Some(v), Some((from, to))) => {
                 let stored = parse_stamp(&v)?;
@@ -448,6 +513,8 @@ impl Note {
             promoted: get("promoted").filter(|p| !p.is_empty()),
             seq,
             superseded,
+            lane,
+            renewed,
             body,
             stamp,
             drifted,
@@ -725,6 +792,8 @@ mod tests {
             promoted: None,
             seq: None,
             superseded: false,
+            lane: None,
+            renewed: None,
             body: "Line one.\n\n---\nstill body".into(),
             stamp: None,
             drifted: false,

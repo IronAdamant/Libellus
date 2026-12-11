@@ -64,15 +64,17 @@ cargo build --release --locked
   `src/brief.rs` the session brief. `src/ledger_meta.rs` the spend totals cache.
 - `src/mcp.rs` the server. `src/groups.rs` the `agent-tools` block and
   `LIBELLUS_TOOLS` / `LIBELLUS_DISABLE`.
-- `src/note.rs` notes. `src/note_cmd.rs` note and resolve, single or batched.
+- `src/note.rs` notes. `src/note_cmd.rs` note and resolve, single or batched;
+  the state slot and `supersedes` (retire), a long summary cut, lane and keep.
   `src/ledger.rs` the ledger. `src/ledger_cmd.rs` spend and ledger commands.
-- `src/board.rs` board tasks, loading and the tree. `src/plan.rs` `libellus_plan`:
-  ops, the outline, cascades, the board lock and writes. `src/board_view.rs`
+- `src/board.rs` board tasks, loading, the tree and project ages. `src/plan.rs`
+  `libellus_plan`: ops, the outline, `replace`, cascades, the board lock and writes. `src/board_view.rs`
   `libellus_board` and the brief's Board section. `src/html.rs` `board.html`.
 - `src/ledger_feed.rs` `spend --stdin`. `src/meter.rs` meter readings, the
   projection, context sizes and the brief's `Spend:` lines. `src/ready.rs`
   `libellus ready`. Settings: `LIBELLUS_CONTEXT_WARN`, `LIBELLUS_PAUSE_AT`,
-  and for the brief `LIBELLUS_STATE_DAYS`, `LIBELLUS_DOING_DAYS` (`src/age.rs`).
+  and for the brief `LIBELLUS_STATE_DAYS`, `LIBELLUS_DOING_DAYS`,
+  `LIBELLUS_PROJECT_DAYS`, `LIBELLUS_QUESTION_DAYS` (`src/age.rs`).
   The first write creates the store (`Store::open_or_create`); reads use
   `Store::find` and answer plainly when it is `None`.
 - `src/similar.rs` word-overlap likeness: near-duplicate open questions and
@@ -106,9 +108,11 @@ cargo build --release --locked
   `tests/v130.rs` (batches, the board, the page, doctor, hooks), `tests/stamps.rs`
   (note stamps, drift, promote's source), `tests/compat.rs` (unknown keys
   kept), `tests/field_1209.rs` (ages, stale state, similar questions, looks
-  answered, partial batches, no cut lines), `tests/oslock.rs`
+  answered, partial batches, no cut lines), `tests/field_1211.rs` (the state
+  slot, supersedes, replace, project ages, lanes, old questions, long
+  summaries, a 1.8.0 store from `tests/fixtures/store-1.8.0`), `tests/oslock.rs`
   (locks across processes, a killed holder, many writers, 1.3 leftovers): the failure
-  modes the design avoids. `tests/surface.rs` holds `tools/list` to 9,300
+  modes the design avoids. `tests/surface.rs` holds `tools/list` to 9,900
   bytes and the instructions under 600: keep tool and parameter descriptions
   short; batch item fields carry no description.
   Keep them passing.

@@ -121,7 +121,7 @@ rewrite the file; the next resolve or promote writes it with LF.
 |---|---|---|
 | `kind` | yes | `decision`, `dead-end`, `question`, `finding`, `context` |
 | `status` | yes | `open` or `resolved`. Default: open for a question, resolved otherwise |
-| `summary` | yes | One line, up to 200 characters, no leading or trailing space |
+| `summary` | yes | One line, up to 200 characters, no leading or trailing space. A longer one sent to `libellus_note` is cut (below) |
 | `agent` | yes | The owning agent. A file whose agent is not the caller is an error |
 | `created` | yes | UTC, `YYYY-MM-DDTHH:MM:SSZ`. Resolve and promote leave it unchanged |
 | `seq` | no | Whole number. New notes get the next value for that agent. Older notes omit it |
@@ -129,12 +129,16 @@ rewrite the file; the next resolve or promote writes it with LF.
 | `evidence` | no | Pointers, each `tool:reference` (see below) |
 | `tags` | no | Slugs |
 | `promoted` | no | Relatum note id written by `libellus_promote` |
+| `lane` | no | A slug: the lane (or scope) the note belongs to. Since 1.9.0 |
+| `renewed` | no | UTC time an open question was last kept (asked again). Since 1.9.0 |
 | `stamp` | no on read, always written | The note's Sigillum stamp (section 2.1) |
 
 Libellus writes the keys in the order of this table: `kind`, `status`,
-`summary`, `agent`, `created`, then `seq`, `superseded`, `evidence`, `tags`
-and `promoted` when set, and `stamp` last, just before the closing `---`.
-Reading accepts any order.
+`summary`, `agent`, `created`, then `seq`, `superseded`, `evidence`, `tags`,
+`promoted`, `lane` and `renewed` when set, and `stamp` last, just before the
+closing `---`. Reading accepts any order. A note written by 1.8.0 or earlier
+has no `lane` or `renewed` and reads, renders and stamps exactly as before;
+1.7 and 1.8 read a note that has them and keep the lines as unknown keys.
 
 Unknown keys (since 1.7.0). A frontmatter line whose key this version does not
 know, written by a newer Libellus or another tool, is kept: read as is, kept
@@ -187,6 +191,38 @@ changed, unless the call passes `supersede` or the outcome starts with
 `SUPERSEDED:` or `REVERSED:`. That call sets `superseded: true`, appends the
 outcome, and is allowed on a note that is already resolved. The replacement
 is atomic.
+
+Retiring (since 1.9.0). A retired note is resolved, `superseded: true`, and
+its body ends `Outcome: SUPERSEDED: by <id>` (the note that retired it). It
+leaves the brief and stays readable by id. Two writes retire:
+
+- `supersedes: [ids]` on `libellus_note` (single or per batch item) retires
+  those notes after the new note is written. Each id must be one of the
+  agent's notes; an unknown id refuses that item alone (`refused`), before
+  anything is written. A note already retired is left as it is.
+- The state slot: `context` is the agent's one current state. Writing a
+  `context` note retires every older `context` note of that agent that is
+  not yet retired, in the same call. In a batch with several, the last holds
+  the slot. The reply lists what was retired under `retired`; a retire that
+  fails is a `warnings` line, and the new note stays written.
+
+A long summary (since 1.9.0). A summary sent to `libellus_note` over 200
+characters is not refused: it is cut to at most 197 characters at the end of
+a word (at a character when no space lies in the second half), a trailing
+`,`, `;` or `:` is dropped, and `...` is added. The whole text as sent becomes
+the body's first paragraph, before the body sent. The reply's `warnings`
+says so (`summary was <n> characters, over 200: cut at a word end; the whole
+text opens the body`, prefixed `notes[<i>]: ` in a batch). A batch never lands
+partly for this. Other faults of a summary (empty, more than one line, a
+control character, leading or trailing space) still refuse the item.
+
+Lanes and keep (since 1.9.0). `libellus_resolve` with `lane` resolves every
+open question whose `lane` is that slug, with `outcome` (default `Closed with
+lane <lane>`); a lane with no open question is an error naming the lanes that
+have some. `libellus_resolve` with `keep: [ids]` sets `renewed` to now on each
+open question named: its age for "Old questions" (section 6, brief) starts
+again. Anything that is not an open question is refused alone. `lane` and
+`keep` each stand alone: neither takes `items`, `id` or `supersede`.
 
 Evidence pointers: `<tool>:<reference>`, the tool a slug, the reference up to 200
 characters with no whitespace, commas or brackets. Libellus does not check that
@@ -427,7 +463,7 @@ starts at the highest `seq` on the board, and a damaged one is an error.
 
 ### libellus_plan
 
-`{agent, ops?, outline?, parent?}`. `ops` is up to 100 operations, applied
+`{agent, ops?, outline?, parent?, replace?}`. `ops` is up to 100 operations, applied
 in order:
 
 ```json
@@ -461,6 +497,24 @@ mixed, any other box (`[X]` too), another bullet, no space after the box,
 an empty or over-long title, or a seventh level. An outline creates at most
 200 tasks. An `[x]` parent with an open child is an error.
 
+`replace` (since 1.9.0) names a project; `outline` is then its whole new task
+list, in order, and `parent` is not allowed. The list may be an outline or
+plain lines: each line may start with `- `, `* `, `+ ` or `1. ` (or `1) `),
+then a box or none, then the title; indentation is as in an outline. Each
+line, top to bottom, is matched by title (case, runs of spaces and a closing
+full stop aside) against the project's tasks not matched yet, open ones
+first: a match is **kept**, moved under its new parent when that changed, and
+set to the line's box when it has one (no box: its status stays). A line with
+no match is **added** (no box: `todo`). Every open task of the project the
+list leaves out is **closed**: dropped, with the outcome `Left out when the
+project's list was replaced` (its open descendants with it). Closed tasks the
+list leaves out stay as history. Kept, added and left-out tasks take new
+`seq` values in list order, the left-out after the list, so the tree lists
+in the order given. The usual cascades and the archive follow: a list that
+is all done closes and archives the project. A task that is not top-level is
+an error. The reply adds `kept` and `closed` (left out) to the fields below;
+`added` lists the new tasks.
+
 The call takes the board lock, reads the board, applies every op to a copy
 in memory, settles reopening, checks that no closed task has an open child,
 settles closing, and only then writes. Any error means no file changes, and
@@ -472,7 +526,7 @@ child under a closed parent, a closed project still on the live board, an
 orphan), and the next `plan` call archives a closed project left behind.
 
 The reply lists only what changed: `added` (ids, in order, so an outline's
-ids are known), `updated`, `removed`, `closed_by_children`, `reopened`,
+ids are known), `kept` and `closed` (`replace` only), `updated`, `removed`, `closed_by_children`, `reopened`,
 `dropped`, `archived` (`{project, folder}`), `files_written`, and `html` (the
 page path) or `html_error`. A failed page write does not undo the board
 write.
@@ -498,7 +552,10 @@ to true. `owner` keeps that agent's tasks and their parents. `project` keeps
 one project; a project that is not live is an error unless
 `include_archived` is set, which appends each archived project as
 `archived <folder>:` and its tree. `text` is cut at 16 KiB on a line
-boundary and says so.
+boundary and says so. When a shown project has had no change anywhere in it
+for `LIBELLUS_PROJECT_DAYS` (default 3), one line follows: `Possibly stale,
+no change for <d>d or more: <id> (<age>), ...` with the calls that replace or
+close it, and the JSON has `stale_projects` (ids).
 
 ### In the brief
 
@@ -509,10 +566,17 @@ that have no open children (a parent with open children closes by itself),
 the time since the task's `updated`. A `doing` task unchanged for
 `LIBELLUS_DOING_DAYS` (default 3) or more ends `(5d, stale)`, and one
 `Stale: <n> doing task(s) unchanged for <d>d or more` line follows the list.
-Then one line of counts for the whole board and the number of archived
+Then each project (since 1.9.0), possibly stale ones first, capped by
+`max_items`: `- project <id>: <title>, <n> open (<age>)`, the age being the
+newest `updated` anywhere in the project. A project with no change for
+`LIBELLUS_PROJECT_DAYS` (default 3) or more ends `(<age>, possibly stale: no
+change for <d>d or more, not shown as work)`: its tasks are left out of the
+caller's list and of the blocked list, and one line gives the calls to
+replace its list (`libellus_plan replace=<id> outline=...`) or close it
+(`set` status `dropped`). Then one line of counts for the whole board and the number of archived
 projects. Blocked tasks owned by others end in their age too. The JSON has
 `board` (`tasks` with `updated` and `stale`, `open_mine`, `stale_mine`,
-`blocked_others`, `counts`, `archived_projects`). A board
+`blocked_others`, `projects` (`{id, title, open, changed, stale?}`), `counts`, `archived_projects`). A board
 that cannot be read sets `board_error` and keeps the notes. With the `board`
 group off, the section is left out.
 
@@ -544,20 +608,24 @@ All arguments are checked against the tool's schema. Unknown arguments, wrong
 types, missing required arguments and values outside an `enum` are errors with
 `isError: true`.
 
-- `libellus_note` `{agent, kind, summary, body?, id?, status?, evidence?, tags?}`
-  returns `{ref, id, kind, status, stamp}`. Without `id`, one is made from the summary.
+- `libellus_note` `{agent, kind, summary, body?, id?, status?, evidence?, tags?,
+  lane?, supersedes?}` returns `{ref, id, kind, status, stamp}`, with
+  `retired` (ids) when it retired notes and `warnings` when a summary was cut
+  (section 2). Without `id`, one is made from the summary.
   Or `{agent, notes}`: up to 50 notes, each `{kind, summary, body?, id?,
-  status?, evidence?, tags?}`, never mixed with the single-note fields.
+  status?, evidence?, tags?, lane?, supersedes?}`, never mixed with the single-note fields.
   Every item is checked before anything is written (its fields and types,
-  the summary's limits, a taken id, an id twice in the batch). A bad item
+  the summary's shape, a taken id, an id twice in the batch, an unknown id
+  in `supersedes`). A summary over 200 characters is cut, not refused. A bad item
   is refused alone and the good items are written in order with
   `overwrite = false` and `seq` numbers taken in one locked step. The reply
-  is `{written, ids, notes: [{id, ref, stamp}]}`; when items were refused it
+  is `{written, ids, notes: [{id, ref, stamp}], retired?, warnings?}`; when items were refused it
   opens with `partial` (`wrote <n> of <m> notes; <k> refused and NOT
   written (see refused). Send only those again, fixed.`) and ends with
   `refused: [{index, start, reason, limit?}]`: the item's place in the
   array, the first 60 characters of its summary (cut at a word, `...`), why,
-  and the limit it broke (200 for a summary, 20000 for a string). When every
+  and the limit it broke (20000 for a string; since 1.9.0 a long summary is
+  no longer a refusal). When every
   item is bad nothing is written and the call fails naming each
   (`notes[2] "<start>": <reason>`). The CLI exits 0 on a partial write. A
   write that fails part way stops the batch and the error names the notes
@@ -584,6 +652,10 @@ types, missing required arguments and values outside an `enum` are errors with
   bad: nothing is written and the call fails.
   `supersede`, or an outcome that starts with `SUPERSEDED:` or `REVERSED:`,
   sets `superseded` and is allowed when the note is already resolved.
+  Or `{agent, lane, outcome?}`: resolves every open question of the lane and
+  returns `{lane, resolved, ids, outcome}`. Or `{agent, keep}`: up to 50 ids
+  of open questions to ask again later; returns `{kept, ids, renewed}`, with
+  `partial` and `refused` as above when some were not open questions.
 - `libellus_ls` `{agent, kind?, status?, limit?, offset?, before_id?, bodies?}`
   returns `{notes, total, offset, returned, truncated, next_offset, next_before_id}`.
   Each note has `stamp` and `drifted` as in `get`.
@@ -602,8 +674,9 @@ types, missing required arguments and values outside an `enum` are errors with
   `before_id` for the next older page, also on a page reached with
   `before_id`. Prefer `next_before_id` for the next call. `total` is the
   count that matches `kind` and `status`.
-- `libellus_brief` `{agent, max_items?}` returns `board` (section 5), `open_questions`,
-  `open_questions_total`, `recent_decisions`, `replaced_decisions`,
+- `libellus_brief` `{agent, max_items?}` returns `board` (section 5), `open_questions`
+  (the fresh ones, since 1.9.0), `open_questions_total` (every open question),
+  `old_questions` and `old_questions_total`, `recent_decisions`, `replaced_decisions`,
   `dead_ends`, `recent_findings`, `context`, `costs`, `truncated`, `text` and
   `drifted` (the ids of drifted notes, only when there are any; the text has
   one `Drifted:` line naming up to 10 of them).
@@ -616,15 +689,31 @@ types, missing required arguments and values outside an `enum` are errors with
   is it cut after a whole line, and it says so. `context` is the newest
   context note, with its body as whole lines and sentences up to 500
   characters (`truncated` when more is left); the text then has one line
-  `<n> more characters of this note: libellus_get --id <id>`. A context note
-  older than the newest current decision by a day or more gets the line
-  `This state is older than the newest decision (<id>, <age>). Write a fresh
-  one: libellus_note --kind context.` and `older_than_decision` in
-  `context`. A context note older than `LIBELLUS_STATE_DAYS` (default 7) is
-  not shown: `context` is null, `state_left_out` is `{id, created}` and the
-  text says `- none shown: the newest state note, <id>, is <age> old, over
-  <d>d (LIBELLUS_STATE_DAYS)` with the calls to read it and to write a fresh
-  one. Open questions that look alike (section 7) fold into one line, the
+  `<n> more characters of this note: libellus_get --id <id>`. When the agent
+  wrote notes after it (any kind, not retired), the state line itself says
+  so: `- <id>: <summary> (<age>; <n> later notes may overtake it. Write a
+  fresh state: libellus_note --kind context)`, and `context` has
+  `later_notes`. (1.8 put `This state is older than the newest decision` on
+  a second line; `older_than_decision` is still in `context`.) A state is
+  never shown as current when it is retired or old. Retired (section 2):
+  `context` is null, `state_retired` is `{id, created}`, and the text says
+  `- none current: the last state note, <id>, was retired by a later note
+  (<age> old)` with the calls to read it and to write a fresh one. Older than
+  `LIBELLUS_STATE_DAYS` (default 3 since 1.9.0, 7 before): `context` is
+  null, `state_left_out` is `{id, created}` and the text says `- none shown:
+  the newest state note, <id>, is <age> old, over <d>d (LIBELLUS_STATE_DAYS)`
+  with the same calls. Only the newest context note is ever considered: an
+  older one never comes back when the newest is retired or old.
+  Open questions not asked for `LIBELLUS_QUESTION_DAYS` (default 3; asked is
+  `renewed` when kept, else `created`) are old. The header counts the two
+  apart, `## Open questions (<fresh> fresh, <old> over <d>d)` (just `(<n>)`
+  when none is old), and lists the fresh ones. `## Old questions (<n>, not
+  asked for <d>d): answer, drop or keep each` follows: up to `max_items`,
+  longest waiting first, `- <id>: <summary> [lane <lane>] (<age>, kept <age>
+  ago)`, then the calls `Answer or drop: libellus_resolve items=[...]` and
+  `Keep (asked again in <d>d): libellus_resolve keep=["<id>"]`, and, when one
+  has a lane, the call that closes it. A question with a lane shows
+  `[lane <lane>]`. Retired findings and dead ends leave the brief. Open questions that look alike (section 7) fold into one line, the
   newest first, ending `[+<n> similar: <ids>]`; `open_questions` lists the
   newest of each group with the others under `similar`, and the header's
   `showing` counts every question on a shown line. `## Looks answered (<n>)`
@@ -792,13 +881,15 @@ are. Every match is a suggestion: nothing is merged, dropped or resolved
 because of one. `tests/field_1209.rs` and the tests in `src/similar.rs` hold
 pairs that must match and pairs that must not.
 
-Settings, read from the environment by the brief (whole days above 0; any
+Settings, read from the environment by the brief and `libellus_board` (whole days above 0; any
 other value means the default):
 
 | Variable | Default | Effect |
 |---|---|---|
-| `LIBELLUS_STATE_DAYS` | 7 | A newest context note older than this is left out of the brief, with one line naming it |
+| `LIBELLUS_STATE_DAYS` | 3 (7 before 1.9.0) | A newest context note older than this is not shown as current: one line names it |
 | `LIBELLUS_DOING_DAYS` | 3 | A `doing` task unchanged for this long is marked `stale` |
+| `LIBELLUS_PROJECT_DAYS` | 3 | A project with no change in it for this long is shown as possibly stale, not as work |
+| `LIBELLUS_QUESTION_DAYS` | 3 | An open question not asked or kept for this long is listed under "Old questions": answer, drop or keep |
 
 ## 8. Protocol behaviour
 

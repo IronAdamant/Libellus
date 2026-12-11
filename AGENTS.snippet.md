@@ -6,9 +6,18 @@ writes a Relatum note. Libellus does not call a model.
 
 - Write a note when you decide something, rule something out, or are unsure:
   `libellus_note` with `kind` decision, dead-end, question, finding or context.
-  Keep the summary to one line. Read it back with `libellus_get`.
+  Keep the summary to one line (a summary over 200 characters is cut at a
+  word and kept whole in the body, with a warning). Read it back with
+  `libellus_get`.
+- `kind` context is your one current state: writing one retires your older
+  state notes in the same call. When something overturns a note (an approval
+  given, a plan changed), write the new note with `supersedes: [ids]`: the old
+  ones leave the brief and stay readable by id.
 - Close a question with `libellus_resolve` and a one-line outcome. A note that
-  is already resolved stays as it is.
+  is already resolved stays as it is. Give a question its `lane`; when the
+  lane ends, `libellus_resolve` with `lane` closes all its questions. When the
+  brief lists "Old questions", answer, drop (outcome `Dropped: why`) or keep
+  (`keep: [ids]`) each.
 - Batch: `libellus_note` takes `notes` (up to 50) and `libellus_resolve`
   takes `items`. One call for several costs one turn. A bad item is refused
   alone: when the reply starts with `partial`, the items under `refused`
@@ -16,9 +25,11 @@ writes a Relatum note. Libellus does not call a model.
   nothing.
 - When a new question's reply names a `similar` open question, resolve the
   one you no longer need. When the brief lists "Looks answered", check each
-  and run the resolve call it gives if it is right. A state line saying it is
-  older than the newest decision, or a task marked `stale`, means write a
-  fresh `context` note or set the task.
+  and run the resolve call it gives if it is right. A state line saying later
+  notes may overtake it, or a task marked `stale`, means write a fresh
+  `context` note or set the task. A project marked "possibly stale" mirrors
+  an order that may have changed: replace its list (`libellus_plan` with
+  `replace` and a plain list) or drop it.
 - Point at proof instead of copying it: `evidence: ["trammel:plan-3/step-2"]`.
 - The board is shared by every agent: the main agent plans a project with
   `libellus_plan` (an `outline` makes a whole tree in one call) and sets

@@ -80,11 +80,36 @@ pub fn run(a: &Args) -> Result<Value, String> {
             "No task matches.\n".to_string()
         };
     }
+    let settings = crate::age::Settings::from_env();
+    let now = crate::fsx::now_secs();
+    let stale: Vec<board::Project> = live
+        .projects()
+        .into_iter()
+        .filter(|p| keep.contains(&p.task.id) && p.stale(now, settings.project_days))
+        .collect();
+    if let Some(first) = stale.first() {
+        let names: Vec<String> = stale
+            .iter()
+            .map(|p| format!("{} ({})", p.task.id, crate::age::of(p.changed, now)))
+            .collect();
+        text.push_str(&format!(
+            "Possibly stale, no change for {}d or more: {}. {}\n",
+            settings.project_days,
+            names.join(", "),
+            board::stale_project_calls(&first.task.id)
+        ));
+    }
     let mut pairs = vec![
         ("text", Value::String(crate::tool::localize(&text))),
         ("counts", live.counts().to_value()),
         ("shown", Value::uint(keep.len() as u64)),
     ];
+    if !stale.is_empty() {
+        pairs.push((
+            "stale_projects",
+            Value::Array(stale.iter().map(|p| Value::str(&p.task.id)).collect()),
+        ));
+    }
     if archived_count > 0 {
         pairs.push(("archived_shown", Value::uint(archived_count)));
     }
@@ -111,16 +136,26 @@ pub struct Section {
 /// Open tasks owned by `agent` that have no open children, doing first, then
 /// blocked, then todo, each with its path from the project and the age of
 /// its last change, capped at `max`. A `doing` task unchanged for
-/// `doing_days` or more is marked stale. One counts line for the whole board
-/// follows.
+/// `doing_days` or more is marked stale. Then each project with its age; a
+/// project with no change for `project_days` is possibly stale: its tasks
+/// are not listed as work, and the line gives the calls to replace or close
+/// it. One counts line for the whole board follows.
 pub fn section(
     live: &Board,
     archived: usize,
     agent: &str,
     max: usize,
     now: i64,
-    doing_days: u64,
+    days: crate::age::Settings,
 ) -> Section {
+    let doing_days = days.doing_days;
+    let projects = live.projects();
+    let stale_projects: Vec<&str> = projects
+        .iter()
+        .filter(|p| p.stale(now, days.project_days))
+        .map(|p| p.task.id.as_str())
+        .collect();
+    let in_stale = |t: &board::Task| stale_projects.contains(&live.project_of(&t.id).as_str());
     let stale = |t: &board::Task| {
         t.status == "doing"
             && crate::age::secs_since(&t.updated, now)
@@ -143,7 +178,7 @@ pub fn section(
         .tree_order()
         .into_iter()
         .enumerate()
-        .filter(|(_, (t, _))| t.owner == agent && is_open(&t.status))
+        .filter(|(_, (t, _))| t.owner == agent && is_open(&t.status) && !in_stale(t))
         // A parent with open children closes by itself; its children are the
         // work, and each line's path names the parents.
         .filter(|(_, (t, _))| {
@@ -203,6 +238,49 @@ pub fn section(
             "Stale: {stale_mine} doing {tasks} unchanged for {doing_days}d or more. Close each or set its status with libellus_plan.\n"
         ));
     }
+    let mut ordered: Vec<&board::Project> = projects.iter().collect();
+    ordered.sort_by_key(|p| !p.stale(now, days.project_days));
+    let mut project_rows = Vec::new();
+    for p in ordered.iter().take(max) {
+        let stale = p.stale(now, days.project_days);
+        let mark = if stale {
+            format!(
+                ", possibly stale: no change for {}d or more, not shown as work",
+                days.project_days
+            )
+        } else {
+            String::new()
+        };
+        text.push_str(&format!(
+            "- project {}: {}, {} open ({}{mark})\n",
+            p.task.id,
+            p.task.title,
+            p.open,
+            crate::age::of(p.changed, now)
+        ));
+        let mut row = vec![
+            ("id", Value::str(&p.task.id)),
+            ("title", Value::str(&p.task.title)),
+            ("open", Value::uint(p.open as u64)),
+            ("changed", Value::str(p.changed)),
+        ];
+        if stale {
+            row.push(("stale", Value::Bool(true)));
+        }
+        project_rows.push(Value::obj(row));
+    }
+    if projects.len() > max {
+        text.push_str(&format!(
+            "Showing {max} of {} projects. The rest are in libellus_board.\n",
+            projects.len()
+        ));
+    }
+    if let Some(first) = stale_projects.first() {
+        text.push_str(&format!(
+            "A possibly stale project may mirror an order that changed. {}\n",
+            board::stale_project_calls(first)
+        ));
+    }
     let c = live.counts();
     text.push_str(&format!(
         "- board: {}, {} archived projects\n",
@@ -214,7 +292,7 @@ pub fn section(
         .tree_order()
         .into_iter()
         .map(|(t, _)| t)
-        .filter(|t| t.status == "blocked" && t.owner != agent)
+        .filter(|t| t.status == "blocked" && t.owner != agent && !in_stale(t))
         .filter(|t| {
             !live
                 .children(&t.id)
@@ -253,6 +331,7 @@ pub fn section(
         ("open_mine", Value::uint(total as u64)),
         ("stale_mine", Value::uint(stale_mine as u64)),
         ("blocked_others", Value::Array(blocked_rows)),
+        ("projects", Value::Array(project_rows)),
         ("counts", c.to_value()),
         ("archived_projects", Value::uint(archived as u64)),
     ]);

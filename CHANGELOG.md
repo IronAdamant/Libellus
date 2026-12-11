@@ -1,5 +1,102 @@
 # Changelog
 
+## 1.9.0 (2026-12-11)
+
+From the field report of 2026-12-11 (a two-day wave of 189 agent runs): the
+brief's "Current state" said "NOT approved ... Delete nothing" in two session
+starts after the deletion was approved and done, the board still held two
+superseded orders with eleven tasks "doing", 83 open questions were shown
+five at a time, and the 200-character summary refused a finished note about
+fifteen times. A strong model works round stale state; a weaker one obeys
+it. Nothing the brief shows as current may be overtaken without saying so.
+
+- **One state slot per agent.** A `context` note is the agent's current
+  state: writing one retires every older state note of that agent in the
+  same call (resolved, `superseded: true`, body ends `Outcome: SUPERSEDED:
+  by <id>`). In a batch the last `context` note holds the slot. The reply
+  lists `retired`. Test: `a_new_state_retires_the_old_one_in_the_same_call`
+  in `tests/field_1211.rs`.
+- **`supersedes` on any note.** `libellus_note` (single, or per batch item)
+  takes `supersedes: [ids]` and retires those notes after writing the new
+  one. A retired note leaves the brief (state, findings, dead ends;
+  decisions move to "Replaced") and stays readable by id. An unknown id
+  refuses that item alone. Test:
+  `supersedes_retires_named_notes_and_a_bad_id_refuses_only_its_item`.
+- **The state line says what may overtake it.** When the agent wrote notes
+  after its state, the same line says so: `- <id>: <summary> (2d; 3 later
+  notes may overtake it. Write a fresh state: libellus_note --kind
+  context)`; `context.later_notes` in the JSON. This replaces 1.8's second
+  line "This state is older than the newest decision". A retired state is
+  not shown: `- none current: the last state note, <id>, was retired by a
+  later note`, `state_retired` in the JSON. A state older than
+  `LIBELLUS_STATE_DAYS` is still not shown, and the default falls from 7
+  days to 3: in a swarm that changes the order twice a day, a state no one
+  touched for three days is more likely stale than current. Only the newest
+  state note is ever considered, so an older one never comes back.
+  Recorded tests changed on purpose: `old_state_is_left_out_and_newer_decisions_flag_it`
+  (`tests/field_1209.rs`) and `every_line_has_an_age_and_old_state_is_flagged`
+  (`src/brief.rs`) now expect the one-line form and the 3-day default.
+- **A project's list replaced in one call.** `libellus_plan` with `replace:
+  <project>` and `outline` makes that list the project's tasks, in order.
+  Plain lines work (`- Title`, `1. Title`, `Title`); a box sets status.
+  Tasks are matched by title (case, spacing and a full stop aside): matches
+  are kept and moved into place, new lines added, open tasks left out
+  dropped with an outcome saying why, closed ones kept as history. The reply
+  lists `kept`, `added` and `closed`. Test:
+  `a_project_list_is_replaced_in_one_call_and_old_projects_say_so`.
+- **Projects carry an age, and an old one is not shown as work.** The
+  brief's Board section lists each project with its open count and the age
+  of the newest change in it. A project with no change for
+  `LIBELLUS_PROJECT_DAYS` (default 3) is "possibly stale": its tasks leave
+  the caller's list and the blocked list, and one line gives the calls to
+  replace its list or drop it. `libellus_board` adds the same line and
+  `stale_projects`. Recorded test changed on purpose:
+  `the_brief_lists_my_open_tasks_with_paths` (`tests/v130.rs`) now expects
+  the project line.
+- **Questions close.** A note takes `lane` (a slug); `libellus_resolve`
+  with `lane` resolves every open question of that lane in one call (a lane
+  with none names the lanes that have some). An open question not asked for
+  `LIBELLUS_QUESTION_DAYS` (default 3) is old: the brief counts fresh and
+  old apart (`## Open questions (12 fresh, 71 over 3d)`) and lists the old
+  ones under `## Old questions`, longest waiting first, with the calls to
+  answer, drop or keep each. `libellus_resolve` with `keep: [ids]` keeps a
+  question open and asks again after the same span (`renewed`). JSON:
+  `open_questions` now lists the fresh ones, `old_questions` and
+  `old_questions_total` the old; `open_questions_total` still counts all.
+  Test: `questions_close_by_lane_and_old_ones_come_back_to_their_author`,
+  `old_questions_are_counted_apart_and_put_back_to_their_author` in
+  `src/brief.rs`.
+- **A long summary is kept, not refused.** Over 200 characters, the summary
+  is cut at the end of a word with `...`, the whole text becomes the body's
+  first paragraph, and the reply warns (`warnings`). A batch never lands
+  partly for this; other faults keep the `refused` shape Mem-Harness 0.11.0
+  reads. The schema says "up to 200 characters (longer: cut at a word, kept
+  whole in body)". Test:
+  `a_long_summary_is_kept_cut_at_a_word_and_a_batch_lands_whole`. Recorded
+  tests changed on purpose:
+  `a_batch_of_notes_writes_the_good_items_and_names_each_refused_one`
+  (`tests/v130.rs`) and `a_partial_batch_over_mcp_is_not_an_error_and_says_so_first`
+  (`tests/field_1209.rs`) no longer use a long summary as the refused item.
+- `tools/list` grows by about 600 bytes for `lane`, `supersedes`, `keep` and
+  `replace`; `tests/surface.rs` now holds it to 9,900.
+
+Compatibility: a store written by 1.8.0 opens unchanged: reads change no
+note or task file, and `check` finds nothing. `tests/field_1211.rs`
+(`a_store_written_by_1_8_0_opens_unchanged`) runs every read on a store
+written by the 1.8.0 release (`tests/fixtures/store-1.8.0`) and compares
+the files byte for byte. New keys `lane` and `renewed` are written only when
+asked for; 1.7 and 1.8 keep them as unknown keys.
+
+Upgrading: stores written by 1.8 read unchanged; the first `context` note
+written by 1.9 retires the older state notes of that agent. A `context` note
+now means "my state": a caller that saves free-form lines as `context` notes
+(Mem-Harness 0.11's PostCompact does, for lines with no kind) should send
+them as `finding`, or the last line becomes the state. A summary over 200
+characters is now kept with a warning; a caller that cut summaries itself
+can stop. `LIBELLUS_STATE_DAYS` defaults to 3; set it to 7 for the 1.8
+behaviour. The brief text has new lines (projects, old questions) and the
+state warning moved into the state line.
+
 ## 1.8.0 (2026-12-10)
 
 From a field report of a live multi-agent project (2026-12-09): stale state
