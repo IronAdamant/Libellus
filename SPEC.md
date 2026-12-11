@@ -695,7 +695,9 @@ types, missing required arguments and values outside an `enum` are errors with
   context note, with its body as whole lines and sentences up to 500
   characters (`truncated` when more is left); the text then has one line
   `<n> more characters of this note: libellus_get --id <id>`. When the agent
-  wrote notes after it (any kind, not retired), the state line itself says
+  wrote notes after it (any kind, not retired, written by a later call: a
+  note stamped in the state's own second is not counted, and a batch is
+  stamped with one time), the state line itself says
   so: `- <id>: <summary> (<age>; <n> later notes may overtake it. Write a
   fresh state: libellus_note --kind context)`, and `context` has
   `later_notes`. (1.8 put `This state is older than the newest decision` on
@@ -895,6 +897,7 @@ other value means the default):
 | `LIBELLUS_DOING_DAYS` | 3 | A `doing` task unchanged for this long is marked `stale` |
 | `LIBELLUS_PROJECT_DAYS` | 3 | A project with no change in it for this long is shown as possibly stale, not as work |
 | `LIBELLUS_QUESTION_DAYS` | 3 | An open question not asked or kept for this long is listed under "Old questions": answer, drop or keep |
+| `LIBELLUS_SPEND_HOURS` | 2 (hours) | The brief's `Spend:` line names an agent to refresh only when its newest context entry is this recent, with its age; no line when none is |
 
 ## 8. Protocol behaviour
 

@@ -16,6 +16,8 @@ const SETTINGS: &[&str] = &[
     "LIBELLUS_DOING_DAYS",
     "LIBELLUS_PROJECT_DAYS",
     "LIBELLUS_QUESTION_DAYS",
+    "LIBELLUS_SPEND_HOURS",
+    "LIBELLUS_CONTEXT_WARN",
 ];
 
 fn cli_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
@@ -133,11 +135,18 @@ fn a_new_state_retires_the_old_one_in_the_same_call() {
             "The owner approved the deletion; done",
         ],
     );
+    // The state was written an hour ago (a note of a later call counts as
+    // later; a note stamped in the state's own second does not).
+    set_time(
+        &dir.join(".libellus/agents/main/notes/ask.md"),
+        "created",
+        &fsx::iso_of(fsx::now_secs() - 3600),
+    );
     // The state line says, in the same line, that a later note may overtake it.
     let brief = ok(&dir, &["brief"]);
     let state = section(&brief, "## Current state\n");
     assert!(
-        state.starts_with("- ask: Asked whether to delete the old folders: NOT approved. Delete nothing (0m; 1 later note may overtake it. Write a fresh state: libellus_note --kind context)\n"),
+        state.starts_with("- ask: Asked whether to delete the old folders: NOT approved. Delete nothing (1h; 1 later note may overtake it. Write a fresh state: libellus_note --kind context)\n"),
         "{brief}"
     );
     // Writing a new state retires the old one in the same call.
@@ -720,4 +729,97 @@ fn a_store_written_by_1_8_0_opens_unchanged() {
     ));
     assert_eq!(strs(out.get("kept")), vec!["step-3"]);
     assert_eq!(strs(out.get("closed")), vec!["step-2"]);
+}
+
+#[test]
+fn notes_of_the_states_own_call_are_not_later_notes() {
+    let dir = project("f1211-same-call");
+    init(&dir);
+    // The state and a finding in one batch are one moment.
+    ok(
+        &dir,
+        &[
+            "note",
+            "--notes",
+            r#"[{"kind":"context","id":"b","summary":"State B"},{"kind":"finding","id":"x","summary":"x"}]"#,
+        ],
+    );
+    let brief = ok(&dir, &["brief"]);
+    let state = section(&brief, "## Current state\n");
+    assert!(state.starts_with("- b: State B (0m)\n"), "{brief}");
+    assert!(!brief.contains("may overtake"), "{brief}");
+    // A note an hour after the state does count; the batch's own item still
+    // does not (the state is moved back so the second is plainly later).
+    set_time(
+        &dir.join(".libellus/agents/main/notes/b.md"),
+        "created",
+        &fsx::iso_of(fsx::now_secs() - 7200),
+    );
+    set_time(
+        &dir.join(".libellus/agents/main/notes/x.md"),
+        "created",
+        &fsx::iso_of(fsx::now_secs() - 7200),
+    );
+    ok(
+        &dir,
+        &[
+            "note",
+            "--kind",
+            "finding",
+            "--id",
+            "y",
+            "--summary",
+            "later",
+        ],
+    );
+    let brief = ok(&dir, &["brief"]);
+    assert!(
+        section(&brief, "## Current state\n")
+            .starts_with("- b: State B (2h; 1 later note may overtake it."),
+        "{brief}"
+    );
+}
+
+#[test]
+fn the_spend_line_names_only_agents_with_a_recent_entry() {
+    let dir = project("f1211-spend");
+    init(&dir);
+    let spend = |agent: &str, secs_ago: i64, key: &str| {
+        ok(
+            &dir,
+            &[
+                "spend",
+                "--agent",
+                agent,
+                "--task",
+                "build",
+                "--context",
+                "400000",
+                "--key",
+                key,
+                "--at",
+                &fsx::iso_of(fsx::now_secs() - secs_ago),
+            ],
+        );
+    };
+    spend("ended", 5 * 3600, "k1");
+    let brief = ok(&dir, &["brief"]);
+    // Nothing recent: no line at all, but the ledger still shows the agent.
+    assert!(!brief.contains("Refresh these agents"), "{brief}");
+    assert!(ok(&dir, &["ledger"]).contains("ended"));
+    spend("live", 600, "k2");
+    let brief = ok(&dir, &["brief"]);
+    assert!(
+        brief.contains("Refresh these agents (context past 350000): live 400000 (10m ago)."),
+        "{brief}"
+    );
+    assert!(!brief.contains("ended 400000"), "{brief}");
+    let ledger = ok(&dir, &["ledger"]);
+    assert!(
+        ledger.contains("ended") && ledger.contains("live"),
+        "{ledger}"
+    );
+    // The setting widens the window.
+    let wide = ok_env(&dir, &["brief"], &[("LIBELLUS_SPEND_HOURS", "8")]);
+    assert!(wide.contains("ended 400000 (5h ago)"), "{wide}");
 }

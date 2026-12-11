@@ -74,7 +74,8 @@ cargo build --release --locked
   projection, context sizes and the brief's `Spend:` lines. `src/ready.rs`
   `libellus ready`. Settings: `LIBELLUS_CONTEXT_WARN`, `LIBELLUS_PAUSE_AT`,
   and for the brief `LIBELLUS_STATE_DAYS`, `LIBELLUS_DOING_DAYS`,
-  `LIBELLUS_PROJECT_DAYS`, `LIBELLUS_QUESTION_DAYS` (`src/age.rs`).
+  `LIBELLUS_PROJECT_DAYS`, `LIBELLUS_QUESTION_DAYS` (`src/age.rs`);
+  `LIBELLUS_SPEND_HOURS` for the `Spend:` line.
   The first write creates the store (`Store::open_or_create`); reads use
   `Store::find` and answer plainly when it is `None`.
 - `src/similar.rs` word-overlap likeness: near-duplicate open questions and

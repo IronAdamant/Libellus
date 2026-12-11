@@ -348,8 +348,15 @@ impl<'a> View<'a> {
             Some(n) => State::Shown(n),
             None => State::None,
         };
+        // Later than the state means written by a later call. A call stamps
+        // all its notes alike and a stamp is a whole second, so a note with
+        // the state's own stamp may be from the same call: it is not counted.
         let later = at.map_or(0, |i| {
-            notes[i + 1..].iter().filter(|n| !n.superseded).count()
+            let stamp = &notes[i].created;
+            notes[i + 1..]
+                .iter()
+                .filter(|n| !n.superseded && n.created != *stamp)
+                .count()
         });
         let mut state_behind = None;
         if let State::Shown(n) = state {

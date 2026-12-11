@@ -179,8 +179,8 @@ the rest.
 The brief never shows an old thing as current:
 
 - The state line is your newest `context` note. When you wrote notes after
-  it, the same line says how many "may overtake it", with the call that
-  writes a fresh state. A state retired by a later note (below) is not shown:
+  it (in a later call; a batch's own items are not later), the same line
+  says how many "may overtake it", with the call that writes a fresh state. A state retired by a later note (below) is not shown:
   one line names it. A state older than `LIBELLUS_STATE_DAYS` (3) is not
   shown either: one line names it and how to read it.
 - A `doing` task unchanged for `LIBELLUS_DOING_DAYS` (3) is marked `stale`.
@@ -540,8 +540,11 @@ latest context size (flagged for a refresh past 350,000), and a projection:
 percent per hour, measured from the readings and the tokens recorded between
 them, and when the 80% and 100% lines are reached. With fewer than two
 readings it says what is missing. The brief carries a `Spend:` line when
-there is something to say. Settings: `LIBELLUS_CONTEXT_WARN` (350000) and
-`LIBELLUS_PAUSE_AT` (80). The tokens that count toward a limit are taken as
+there is something to say; it names an agent to refresh (with the age of its
+newest entry) only when that entry is within `LIBELLUS_SPEND_HOURS` (2), as
+an agent that has ended cannot be refreshed. The ledger still shows every
+agent. Settings: `LIBELLUS_CONTEXT_WARN` (350000), `LIBELLUS_PAUSE_AT` (80)
+and `LIBELLUS_SPEND_HOURS` (2). The tokens that count toward a limit are taken as
 `tokens_in + tokens_out + cache_write`; reading the cache again is left out.
 
 ## Upgrading

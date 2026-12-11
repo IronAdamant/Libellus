@@ -173,7 +173,7 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
         check_supersedes(store, agent, &new)?;
         let mut likeness = Likeness::new(store, agent, std::slice::from_ref(&new));
         let seq = crate::seq::alloc_seqs(store, agent, 1)?;
-        let (id, status, stamp) = write_new(&notes_dir, agent, &new, seq)?;
+        let (id, status, stamp) = write_new(&notes_dir, agent, &new, seq, &fsx::now_iso())?;
         likeness.check(&id, &new);
         let mut after = After::default();
         after.warnings.extend(new.cut_warning());
@@ -255,12 +255,15 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
     let mut rows = Vec::new();
     let mut after = After::default();
     let mut state: Option<String> = None;
+    // One stamp for the whole batch: its items are one moment, so the brief
+    // never counts them as later than the batch's own state.
+    let at_batch = fsx::now_iso();
     // A state is one thing: only a batch with exactly one context item
     // writes a state. Several are plain context notes, as in 1.8 (an older
     // caller saving lines as context must not retire the real state).
     let states = batch.iter().filter(|n| n.kind == "context").count();
     for (i, new) in batch.iter().enumerate() {
-        match write_new(&notes_dir, agent, new, first + i as u64) {
+        match write_new(&notes_dir, agent, new, first + i as u64, &at_batch) {
             Ok((id, _, stamp)) => {
                 likeness.check(&id, new);
                 let label = format!("notes[{}]: ", at[i]);
@@ -653,6 +656,7 @@ fn write_new(
     agent: &str,
     new: &NewNote,
     seq: u64,
+    created: &str,
 ) -> Result<(String, String, String), String> {
     let attempts: u32 = if new.id.is_some() { 1 } else { 999 };
     for ntry in 1..=attempts {
@@ -671,7 +675,7 @@ fn write_new(
             status: new.status.clone(),
             summary: new.summary.clone(),
             agent: agent.to_string(),
-            created: fsx::now_iso(),
+            created: created.to_string(),
             evidence: new.evidence.clone(),
             tags: new.tags.clone(),
             promoted: None,

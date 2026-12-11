@@ -81,6 +81,29 @@ it. Nothing the brief shows as current may be overtaken without saying so.
   `a_batch_of_notes_writes_the_good_items_and_names_each_refused_one`
   (`tests/v130.rs`) and `a_partial_batch_over_mcp_is_not_an_error_and_says_so_first`
   (`tests/field_1209.rs`) no longer use a long summary as the refused item.
+- **A later note is a note of a later call.** Notes written in the same
+  call as the state (a batch with a state and a finding) no longer count as
+  "later notes may overtake it": a batch is stamped with one time, and a
+  note stamped in the state's own second is not counted (a later call in
+  that same second cannot be told apart, so it is left out). Test:
+  `notes_of_the_states_own_call_are_not_later_notes`
+  (`tests/field_1211.rs`); `a_new_state_retires_the_old_one_in_the_same_call`
+  now ages its state an hour before the later note, on purpose.
+- **The Spend line names only agents that can still be refreshed.** "Refresh
+  these agents (context past 350000)" listed agents from a wave that ended
+  five hours earlier. It now names only agents whose newest context entry
+  is within `LIBELLUS_SPEND_HOURS` (default 2), each with its age (`name
+  400000 (10m ago)`), and is absent when none is recent. `libellus ledger`
+  and `refresh` in its JSON still show every agent (12 hours). Tests:
+  `the_spend_line_names_only_agents_with_a_recent_entry`
+  (`tests/field_1211.rs`),
+  `only_recent_agents_are_named_for_a_refresh_with_their_age`
+  (`src/meter.rs`).
+- **`libellus --help` names every argument.** It was missing `note
+  --supersedes` and `--lane` (and the batch item keys `supersedes`, `lane`),
+  `resolve --lane` and `--keep`, and `plan --replace`. Test:
+  `the_help_names_every_flag_a_tool_takes` (`src/cli.rs`) fails when any
+  tool parameter is left out of the usage text.
 - `tools/list` grows by about 600 bytes for `lane`, `supersedes`, `keep` and
   `replace`; `tests/surface.rs` now holds it to 9,900.
 

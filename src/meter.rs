@@ -7,6 +7,7 @@
 //! burn rate that follows how hard the agents are working now. Libellus
 //! only does the sums: it never calls a model.
 
+use crate::age;
 use crate::fsx;
 use crate::json::{self, Value};
 use crate::ledger::Entry;
@@ -18,6 +19,10 @@ pub const DEFAULT_CONTEXT_WARN: u64 = 350_000;
 pub const DEFAULT_PAUSE_AT: u64 = 80;
 /// A context figure older than this is not flagged: that agent has stopped.
 pub const CONTEXT_FRESH_SECS: i64 = 12 * 3600;
+/// Setting: the brief names an agent to refresh only when its newest ledger
+/// entry is within this many hours. An agent that ended hours ago cannot be
+/// refreshed, so naming it is stale state shown as an instruction.
+pub const DEFAULT_SPEND_HOURS: u64 = 2;
 /// Largest readings file read.
 const MAX_READINGS_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -25,10 +30,12 @@ const MAX_READINGS_BYTES: u64 = 4 * 1024 * 1024;
 pub struct Settings {
     pub context_warn: u64,
     pub pause_at: u64,
+    pub spend_hours: u64,
 }
 
 impl Settings {
-    /// `LIBELLUS_CONTEXT_WARN` and `LIBELLUS_PAUSE_AT`, else the defaults.
+    /// `LIBELLUS_CONTEXT_WARN`, `LIBELLUS_PAUSE_AT` and
+    /// `LIBELLUS_SPEND_HOURS`, else the defaults.
     pub fn from_env() -> Settings {
         let num = |var: &str, default: u64| {
             std::env::var(var)
@@ -40,6 +47,7 @@ impl Settings {
         Settings {
             context_warn: num("LIBELLUS_CONTEXT_WARN", DEFAULT_CONTEXT_WARN),
             pause_at: num("LIBELLUS_PAUSE_AT", DEFAULT_PAUSE_AT).min(100),
+            spend_hours: num("LIBELLUS_SPEND_HOURS", DEFAULT_SPEND_HOURS).min(8760),
         }
     }
 
@@ -413,6 +421,35 @@ pub fn contexts(entries: &[Entry], settings: &Settings, now: i64) -> Vec<Value> 
         .collect()
 }
 
+/// The agents past the context warning whose newest ledger entry is within
+/// `LIBELLUS_SPEND_HOURS`, each with the age of that entry. `None` when there
+/// are none: an agent that ended hours ago cannot be refreshed.
+fn refresh_line(entries: &[Entry], settings: &Settings, now: i64) -> Option<String> {
+    let limit = settings.spend_hours as i64 * 3600;
+    let over: Vec<String> = contexts(entries, settings, now)
+        .iter()
+        .filter(|c| c.get("refresh").and_then(Value::as_bool) == Some(true))
+        .filter_map(|c| {
+            let secs = age::secs_since(c.get("at").and_then(Value::as_str)?, now)?;
+            (secs <= limit).then(|| {
+                format!(
+                    "{} {} ({} ago)",
+                    c.get("agent").and_then(Value::as_str).unwrap_or(""),
+                    c.get("tokens").and_then(Value::as_u64).unwrap_or(0),
+                    age::short(secs)
+                )
+            })
+        })
+        .collect();
+    (!over.is_empty()).then(|| {
+        format!(
+            "Refresh these agents (context past {}): {}.",
+            settings.context_warn,
+            over.join(", ")
+        )
+    })
+}
+
 /// The warning lines for the brief: the projection sentence when there is a
 /// reading, and the agents that should be refreshed. Empty when quiet.
 pub fn brief_lines(store: &Store, settings: &Settings, now: i64) -> Vec<String> {
@@ -423,24 +460,7 @@ pub fn brief_lines(store: &Store, settings: &Settings, now: i64) -> Vec<String> 
         let p = project(&readings, None, &entries, settings, now);
         out.push(p.summary);
     }
-    let over: Vec<String> = contexts(&entries, settings, now)
-        .iter()
-        .filter(|c| c.get("refresh").and_then(Value::as_bool) == Some(true))
-        .map(|c| {
-            format!(
-                "{} {}",
-                c.get("agent").and_then(Value::as_str).unwrap_or(""),
-                c.get("tokens").and_then(Value::as_u64).unwrap_or(0)
-            )
-        })
-        .collect();
-    if !over.is_empty() {
-        out.push(format!(
-            "Refresh these agents (context past {}): {}.",
-            settings.context_warn,
-            over.join(", ")
-        ));
-    }
+    out.extend(refresh_line(&entries, settings, now));
     out
 }
 
@@ -477,6 +497,7 @@ mod tests {
     const S: Settings = Settings {
         context_warn: 350_000,
         pause_at: 80,
+        spend_hours: 2,
     };
 
     #[test]
@@ -561,5 +582,31 @@ mod tests {
         assert_eq!(rows[0].get("agent").and_then(Value::as_str), Some("sub-1"));
         assert_eq!(rows[0].get("refresh").and_then(Value::as_bool), Some(false));
         assert_eq!(rows[1].get("refresh").and_then(Value::as_bool), Some(true));
+    }
+
+    #[test]
+    fn only_recent_agents_are_named_for_a_refresh_with_their_age() {
+        let mut live = spend("2026-11-29T06:30:00Z", 1);
+        live.agent = "live".into();
+        live.context = Some(400_000);
+        let mut gone = spend("2026-11-29T01:00:00Z", 1);
+        gone.agent = "gone".into();
+        gone.context = Some(500_000);
+        let now = fsx::epoch_of("2026-11-29T07:00:00Z").unwrap();
+        // "gone" ended six hours ago: still in the ledger, not in the line.
+        let line = refresh_line(&[live.clone(), gone.clone()], &S, now).unwrap();
+        assert_eq!(
+            line,
+            "Refresh these agents (context past 350000): live 400000 (30m ago)."
+        );
+        // No recent agent: no line.
+        assert_eq!(refresh_line(&[gone.clone()], &S, now), None);
+        // The setting moves the window.
+        let wide = Settings {
+            spend_hours: 8,
+            ..S
+        };
+        let line = refresh_line(&[live, gone], &wide, now).unwrap();
+        assert!(line.contains("gone 500000 (6h ago)"), "{line}");
     }
 }
