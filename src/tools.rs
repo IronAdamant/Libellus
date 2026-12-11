@@ -63,7 +63,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "libellus_note",
         group: "core",
-        description: "Write private notes as you work: decisions, dead ends, findings, open questions. kind context is your one current state: a new one retires the older. Pass notes to write several in one call; a bad note is refused alone (refused).",
+        description: "Write private notes as you work: decisions, dead ends, findings, open questions. kind context is your one current state: a new one (one per call) retires the older. Pass notes to write several in one call; a bad note is refused alone (refused).",
         params: &[
             AGENT,
             opt(

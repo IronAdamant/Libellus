@@ -202,8 +202,13 @@ leaves the brief and stays readable by id. Two writes retire:
   anything is written. A note already retired is left as it is.
 - The state slot: `context` is the agent's one current state. Writing a
   `context` note retires every older `context` note of that agent that is
-  not yet retired, in the same call. In a batch with several, the last holds
-  the slot. The reply lists what was retired under `retired`; a retire that
+  not yet retired, in the same call. A state is one thing: in a batch, a
+  `context` item takes the slot only when it is the batch's only `context`
+  item. Two or more `context` items in one batch take no slot and retire
+  nothing: they are written as plain context notes, as 1.8 did, and
+  `warnings` says so and how to write a state. (Mem-Harness 0.11 and older
+  save compaction lines that way.) `supersedes` on an item works in any
+  batch. The reply lists what was retired under `retired`; a retire that
   fails is a `warnings` line, and the new note stays written.
 
 A long summary (since 1.9.0). A summary sent to `libellus_note` over 200

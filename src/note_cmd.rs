@@ -18,7 +18,8 @@
 //! warns. A note can name the notes it `supersedes`; they are retired in the
 //! same call (marked replaced, out of the brief, still readable by id). A
 //! `context` note is the agent's one state slot: writing one retires every
-//! older state note of that agent in the same call.
+//! older state note of that agent in the same call. A batch with two or more
+//! `context` items writes them as plain context notes, as 1.8 did, and warns.
 
 use crate::fsx;
 use crate::json::Value;
@@ -254,6 +255,10 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
     let mut rows = Vec::new();
     let mut after = After::default();
     let mut state: Option<String> = None;
+    // A state is one thing: only a batch with exactly one context item
+    // writes a state. Several are plain context notes, as in 1.8 (an older
+    // caller saving lines as context must not retire the real state).
+    let states = batch.iter().filter(|n| n.kind == "context").count();
     for (i, new) in batch.iter().enumerate() {
         match write_new(&notes_dir, agent, new, first + i as u64) {
             Ok((id, _, stamp)) => {
@@ -263,7 +268,7 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
                     after.warnings.push(format!("{label}{w}"));
                 }
                 after.retire_named(store, agent, &id, new, &label);
-                if new.kind == "context" {
+                if new.kind == "context" && states == 1 {
                     state = Some(id.clone());
                 }
                 rows.push(Value::obj(vec![
@@ -310,6 +315,11 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
     }
     if let Some(id) = state {
         after.retire_states(store, agent, &id);
+    }
+    if states > 1 {
+        after.warnings.push(format!(
+            "{states} context notes in one batch: none took the state slot and nothing was retired. To write your state, send one context note (alone, or as the only context item of a batch)."
+        ));
     }
     likeness.add_to(&mut pairs, &mut after.warnings);
     after.add_to(&mut pairs);

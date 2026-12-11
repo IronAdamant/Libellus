@@ -13,9 +13,13 @@ it. Nothing the brief shows as current may be overtaken without saying so.
 - **One state slot per agent.** A `context` note is the agent's current
   state: writing one retires every older state note of that agent in the
   same call (resolved, `superseded: true`, body ends `Outcome: SUPERSEDED:
-  by <id>`). In a batch the last `context` note holds the slot. The reply
-  lists `retired`. Test: `a_new_state_retires_the_old_one_in_the_same_call`
-  in `tests/field_1211.rs`.
+  by <id>`). A state is one thing: in a batch, a `context` item takes the
+  slot only when it is the only `context` item; two or more take no slot,
+  retire nothing, are written as plain context notes as in 1.8, and the
+  reply warns. The reply lists `retired`. Tests:
+  `a_new_state_retires_the_old_one_in_the_same_call`,
+  `several_context_items_in_one_batch_take_no_slot_as_in_1_8` in
+  `tests/field_1211.rs`.
 - **`supersedes` on any note.** `libellus_note` (single, or per batch item)
   takes `supersedes: [ids]` and retires those notes after writing the new
   one. A retired note leaves the brief (state, findings, dead ends;
@@ -89,9 +93,11 @@ asked for; 1.7 and 1.8 keep them as unknown keys.
 
 Upgrading: stores written by 1.8 read unchanged; the first `context` note
 written by 1.9 retires the older state notes of that agent. A `context` note
-now means "my state": a caller that saves free-form lines as `context` notes
-(Mem-Harness 0.11's PostCompact does, for lines with no kind) should send
-them as `finding`, or the last line becomes the state. A summary over 200
+now means "my state" when it is written alone or as the only `context` item
+of a batch. Mem-Harness 0.12.0 sends compaction lines as findings. Older
+Mem-Harness (0.11.0 and before) sends them as several `context` items in one
+batch; those are safe: a batch with two or more `context` items takes no
+state slot and retires nothing, exactly as in 1.8. A summary over 200
 characters is now kept with a warning; a caller that cut summaries itself
 can stop. `LIBELLUS_STATE_DAYS` defaults to 3; set it to 7 for the 1.8
 behaviour. The brief text has new lines (projects, old questions) and the

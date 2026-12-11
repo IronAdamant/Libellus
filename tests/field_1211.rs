@@ -168,16 +168,17 @@ fn a_new_state_retires_the_old_one_in_the_same_call() {
     // Still readable by id.
     let got = parsed(&ok(&dir, &["get", "--id", "ask"]));
     assert_eq!(got.get("superseded").and_then(Value::as_bool), Some(true));
-    // Two states in one batch: the last holds the slot.
+    // One context item among other kinds in a batch takes the slot.
     let out = parsed(&ok(
         &dir,
         &[
             "note",
             "--notes",
-            r#"[{"kind":"context","id":"s1","summary":"First"},{"kind":"finding","id":"f","summary":"A finding"},{"kind":"context","id":"s2","summary":"Second"}]"#,
+            r#"[{"kind":"finding","id":"f","summary":"A finding"},{"kind":"context","id":"s2","summary":"Second"}]"#,
         ],
     ));
-    assert_eq!(strs(out.get("retired")), vec!["done", "s1"]);
+    assert_eq!(strs(out.get("retired")), vec!["done"]);
+    assert!(out.get("warnings").is_none(), "{}", out.to_json());
     let brief = ok(&dir, &["brief"]);
     assert!(
         section(&brief, "## Current state\n").starts_with("- s2: Second (0m)\n"),
@@ -186,6 +187,60 @@ fn a_new_state_retires_the_old_one_in_the_same_call() {
     // The check sees nothing odd.
     let check = parsed(&ok(&dir, &["check"]));
     assert_eq!(check.get("warnings").map(Value::to_json), Some("[]".into()));
+}
+
+#[test]
+fn several_context_items_in_one_batch_take_no_slot_as_in_1_8() {
+    // Mem-Harness 0.11 and older save compaction lines as context items in
+    // one batch: they must not retire the real state or each other.
+    let dir = project("f1211-many-contexts");
+    init(&dir);
+    ok(
+        &dir,
+        &[
+            "note",
+            "--kind",
+            "context",
+            "--id",
+            "real",
+            "--summary",
+            "The real state",
+        ],
+    );
+    let out = parsed(&ok(
+        &dir,
+        &[
+            "note",
+            "--notes",
+            r#"[{"kind":"context","id":"c1","summary":"Line one","tags":["from-compact"]},{"kind":"context","id":"c2","summary":"Line two","tags":["from-compact"]},{"kind":"context","id":"c3","summary":"Line three","tags":["from-compact"]}]"#,
+        ],
+    ));
+    assert_eq!(out.get("written").and_then(Value::as_u64), Some(3));
+    assert!(out.get("retired").is_none(), "{}", out.to_json());
+    assert_eq!(
+        strs(out.get("warnings")),
+        vec!["3 context notes in one batch: none took the state slot and nothing was retired. To write your state, send one context note (alone, or as the only context item of a batch)."]
+    );
+    for id in ["real", "c1", "c2", "c3"] {
+        let text = note_file(&dir, id);
+        assert!(!text.contains("superseded"), "{id}: {text}");
+    }
+    let got = parsed(&ok(&dir, &["get", "--id", "real"]));
+    assert!(got.get("superseded").is_none());
+    // The single form still takes the slot.
+    let out = parsed(&ok(
+        &dir,
+        &[
+            "note",
+            "--kind",
+            "context",
+            "--id",
+            "next",
+            "--summary",
+            "Next state",
+        ],
+    ));
+    assert_eq!(strs(out.get("retired")), vec!["real", "c1", "c2", "c3"]);
 }
 
 #[test]
