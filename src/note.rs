@@ -12,6 +12,9 @@ use std::cmp::Ordering;
 use std::fs;
 use std::path::Path;
 
+/// The tag Mem-Harness 0.2.0 to 0.11.0 put on the lines it saves after a
+/// compaction, and sent as kind `context`. Such a line is never a state.
+pub const FROM_COMPACT: &str = "from-compact";
 pub const KINDS: &[&str] = &["decision", "dead-end", "question", "finding", "context"];
 pub const STATUSES: &[&str] = &["open", "resolved"];
 pub const MAX_SUMMARY: usize = 200;
@@ -302,6 +305,11 @@ pub fn load_one(store: &Store, agent: &str, id: &str) -> Result<Note, String> {
 }
 
 impl Note {
+    /// The agent's state: a `context` note that is not a compaction line.
+    pub fn is_state(&self) -> bool {
+        self.kind == "context" && !self.tags.iter().any(|t| t == FROM_COMPACT)
+    }
+
     /// The file text with a fresh `stamp` as the last frontmatter line. The
     /// stamp is the `sha256-c1` stamp of this same text without that line.
     pub fn render(&self) -> String {

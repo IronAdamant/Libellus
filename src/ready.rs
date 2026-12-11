@@ -68,16 +68,36 @@ fn answer() -> (&'static str, String) {
     )
 }
 
+/// Every note file of every agent, in folders too (an id such as `a/b` is
+/// `a/b.md`). Counts names only; a link is not followed.
 fn count_notes(store: &Store) -> usize {
+    store
+        .agents()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|agent| store.notes_dir(agent).ok())
+        .map(|dir| count_md(&dir, 0))
+        .sum()
+}
+
+fn count_md(dir: &std::path::Path, depth: usize) -> usize {
+    // An id has at most a few parts; a deeper tree is not a note tree.
+    if depth > 8 {
+        return 0;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
     let mut n = 0;
-    for agent in store.agents().unwrap_or_default() {
-        if let Ok(dir) = store.notes_dir(&agent) {
-            if let Ok(rd) = std::fs::read_dir(dir) {
-                n += rd
-                    .flatten()
-                    .filter(|e| e.file_name().to_string_lossy().ends_with(".md"))
-                    .count();
-            }
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        match e.file_type() {
+            Ok(t) if t.is_dir() => n += count_md(&e.path(), depth + 1),
+            Ok(t) if t.is_file() && name.ends_with(".md") => n += 1,
+            _ => {}
         }
     }
     n

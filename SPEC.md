@@ -206,8 +206,14 @@ leaves the brief and stays readable by id. Two writes retire:
   `context` item takes the slot only when it is the batch's only `context`
   item. Two or more `context` items in one batch take no slot and retire
   nothing: they are written as plain context notes, as 1.8 did, and
-  `warnings` says so and how to write a state. (Mem-Harness 0.11 and older
-  save compaction lines that way.) `supersedes` on an item works in any
+  `warnings` says so and how to write a state. A `context` item tagged
+  `from-compact` is a compaction line (Mem-Harness 0.2.0 to 0.11.0 tag the
+  lines they save after a compaction so): in the single form and in any
+  batch, whatever the count, it is written as a `finding` (tag kept), takes
+  no slot, retires nothing, and the reply has one `warnings` line saying so.
+  The brief treats a stored `context` note tagged `from-compact` (written by
+  1.8) as no state: it is never "Current state" and never retired as one.
+  `supersedes` on an item works in any
   batch. The reply lists what was retired under `retired`; a retire that
   fails is a `warnings` line, and the new note stays written.
 
