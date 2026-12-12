@@ -1200,6 +1200,84 @@ fn the_claude_hooks_are_valid_json_and_run_without_a_shell() {
 }
 
 #[test]
+fn the_agy_hook_is_valid_json_and_injects_the_brief() {
+    let dir = project("v130-hook-agy");
+    let elsewhere = project("v130-hook-agy-elsewhere");
+    init(&dir);
+    let text = ok(&cli(&dir, &["hook", "--agent", "main", "--host", "agy"]));
+    let body: String = text
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let v = parsed(&body);
+    let start = v
+        .get("libellus")
+        .and_then(|o| o.get("SessionStart"))
+        .and_then(Value::as_array)
+        .expect("libellus.SessionStart flat array");
+    assert_eq!(start.len(), 1);
+    assert_eq!(start[0].get("type").and_then(Value::as_str), Some("command"));
+    assert_eq!(
+        start[0].get("command").and_then(Value::as_str),
+        Some("libellus hook-run session-start --agent main --host agy")
+    );
+    for bad in ["&&", "||", "~", "$", "%"] {
+        assert!(!body.contains(bad), "shell syntax {bad} in {body}");
+    }
+
+    // Running from another directory (like ~/.gemini/config) resolves cwd and
+    // workspacePaths from AGY stdin and returns double-nested systemMessage.
+    let dir_str = dir.display().to_string();
+    for stdin in [
+        Value::obj(vec![
+            ("hookEventName", Value::str("SessionStart")),
+            ("conversationId", Value::str("conv-1")),
+            ("cwd", Value::str(&dir_str)),
+        ])
+        .to_json(),
+        Value::obj(vec![
+            ("hookEventName", Value::str("SessionStart")),
+            ("conversationId", Value::str("conv-2")),
+            ("workspacePaths", Value::Array(vec![Value::str(&dir_str)])),
+        ])
+        .to_json(),
+    ] {
+        let out = hook_run(
+            &elsewhere,
+            &["hook-run", "session-start", "--agent", "main", "--host", "agy"],
+            &stdin,
+        );
+        assert_eq!(out.status.code(), Some(0));
+        let doc = parsed(&String::from_utf8_lossy(&out.stdout));
+        let msg = doc
+            .get("injectSteps")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|s| s.get("systemMessage"))
+            .and_then(|s| s.get("systemMessage"))
+            .and_then(Value::as_str)
+            .expect("injectSteps[0].systemMessage.systemMessage");
+        assert!(msg.starts_with("# Libellus brief for main"), "{msg}");
+    }
+
+    // Without a .libellus store in the workspace, AGY gets valid empty protojson `{}`.
+    let nostore_stdin = Value::obj(vec![
+        ("hookEventName", Value::str("SessionStart")),
+        ("conversationId", Value::str("conv-3")),
+        ("cwd", Value::str(elsewhere.display().to_string())),
+    ])
+    .to_json();
+    let out = hook_run(
+        &elsewhere,
+        &["hook-run", "session-start", "--agent", "main", "--host", "agy"],
+        &nostore_stdin,
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+}
+
+#[test]
 fn the_page_header_counts_what_the_kanban_shows() {
     // Projects have their own section; the kanban holds the tasks under them.
     // The header counts the same tasks, and the projects apart, so a reader

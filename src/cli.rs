@@ -44,9 +44,9 @@ USAGE
                                       totals by agent, task, day; context sizes; projection
   libellus ready [--json]             is the store set up? (one line; exit 0)
   libellus ledger --agent A --archive   move the ledger into archive/ and start a fresh one
-  libellus hook --agent NAME [--host cursor|claude|generic]
-  libellus hook-run session-start --agent NAME | subagent-start
-                                      what the Claude Code hooks run (reads the hook JSON on stdin)
+  libellus hook --agent NAME [--host cursor|claude|agy|generic]
+  libellus hook-run session-start --agent NAME [--host claude|agy] | subagent-start
+                                      what the Claude Code / AGY hooks run (reads the hook JSON on stdin)
   libellus check                      read every note, ledger and board file; fail on any damage
   libellus doctor [--fix]             diagnose the setup; exit 1 when a check fails
   libellus mcp                        start the stdio MCP server (same as libellus-mcp)
