@@ -50,6 +50,8 @@ struct NewNote {
     lane: Option<String>,
     /// Notes this one replaces, retired after it is written.
     supersedes: Vec<String>,
+    /// Optional validated FailureCapsule for `kind: dead-end` notes.
+    capsule: Option<crate::capsule::FailureCapsule>,
     /// Characters of the summary as sent, when it was cut to fit.
     cut_from: Option<usize>,
     /// A `context` item tagged `from-compact`: a compaction line from an
@@ -154,6 +156,7 @@ const SINGLE: &[&str] = &[
     "tags",
     "lane",
     "supersedes",
+    "capsule",
 ];
 
 pub fn add(a: &Args) -> Result<Value, String> {
@@ -182,6 +185,7 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
             a.list("tags").iter().map(|s| s.to_string()).collect(),
             a.str("lane"),
             a.list("supersedes").iter().map(|s| s.to_string()).collect(),
+            a.get("capsule"),
         )?;
         check_supersedes(store, agent, &new)?;
         let mut likeness = Likeness::new(store, agent, std::slice::from_ref(&new));
@@ -230,6 +234,7 @@ fn add_in(store: &Store, a: &Args) -> Result<Value, String> {
                     field_list(item, "tags").unwrap_or_default(),
                     field_str(item, "lane"),
                     field_list(item, "supersedes").unwrap_or_default(),
+                    field(item, "capsule"),
                 )
             })
             .and_then(|n| {
@@ -592,6 +597,7 @@ fn check_new(
     tags: Vec<String>,
     lane: Option<&str>,
     supersedes: Vec<String>,
+    capsule_val: Option<&Value>,
 ) -> Result<NewNote, String> {
     if !note::KINDS.contains(&kind) {
         return Err(format!("kind must be one of: {}", note::KINDS.join(", ")));
@@ -649,6 +655,15 @@ fn check_new(
     // A compaction line from an older Mem-Harness is a finding, not a state.
     let from_compact = kind == "context" && seen.iter().any(|t| t == note::FROM_COMPACT);
     let kind = if from_compact { "finding" } else { kind };
+    let capsule = match capsule_val {
+        None => None,
+        Some(_) if kind != "dead-end" => {
+            return Err(format!(
+                "capsule is only valid on kind: dead-end notes, got kind \"{kind}\""
+            ));
+        }
+        Some(v) => Some(crate::capsule::FailureCapsule::from_json(v)?),
+    };
     Ok(NewNote {
         id: id.map(str::to_string),
         kind: kind.to_string(),
@@ -665,6 +680,7 @@ fn check_new(
         tags: seen,
         lane: lane.map(str::to_string),
         supersedes: named,
+        capsule,
         cut_from,
         from_compact,
     })
@@ -704,6 +720,7 @@ fn write_new(
             superseded: false,
             lane: new.lane.clone(),
             renewed: None,
+            capsule: new.capsule.clone(),
             body: new.body.clone(),
             stamp: None,
             drifted: false,

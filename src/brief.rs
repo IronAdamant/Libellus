@@ -760,10 +760,16 @@ fn compose(p: &Parts, max: usize, shrunk: bool) -> Composed {
     let dead_ends = newest(&v.dead_ends, max);
     text.push_str("\n## Dead ends\n");
     for note in &dead_ends {
+        let cap = note
+            .capsule
+            .as_ref()
+            .map(|c| format!(" [{} {} -> {}]", c.attempt, c.failure_class, c.next_role))
+            .unwrap_or_default();
         text.push_str(&format!(
-            "- {}: {} ({})\n",
+            "- {}: {}{} ({})\n",
             note.id,
             note.summary,
+            cap,
             v.age(note)
         ));
     }
@@ -959,6 +965,9 @@ fn note_json(note: &Note) -> Value {
     if let Some(renewed) = &note.renewed {
         pairs.push(("renewed", Value::str(renewed)));
     }
+    if let Some(capsule) = &note.capsule {
+        pairs.push(("capsule", capsule.to_value()));
+    }
     Value::obj(pairs)
 }
 
@@ -1005,6 +1014,7 @@ mod tests {
             superseded: false,
             lane: None,
             renewed: None,
+            capsule: None,
             body: String::new(),
             stamp: None,
             drifted: false,

@@ -16,15 +16,16 @@ USAGE
   libellus init                       create .libellus/ in this folder
   libellus note --agent A --kind K --summary S [--body B] [--id I] [--status open|resolved]
                 [--evidence tool:ref]... [--tags T]... [--lane SLUG] [--supersedes ID]...
+                [--capsule JSON | --capsule-file PATH]
   libellus note --agent A --notes '[{"kind":"decision","summary":"..."}, ...]'
-                                      item keys also: supersedes (ids), lane
+                                      item keys also: supersedes (ids), lane, capsule
   libellus note --agent A --notes-file PATH      a batch of up to 50 notes
   libellus get --agent A --id I
   libellus resolve --agent A --id I --outcome TEXT [--supersede]
   libellus resolve --agent A --items '[{"id":"...","outcome":"..."}]'   (or --items-file PATH)
   libellus resolve --agent A --lane SLUG [--outcome TEXT]     close every open question of a lane
   libellus resolve --agent A --keep ID...                     keep old questions open (renewed)
-  libellus plan --agent A --ops '[{"add":{"title":"..."}}, {"set":{"id":"x","status":"done"}}]'
+  libellus plan --agent A --ops '[{"add":{"title":"...","edges":["blocks:b"]}}, {"set":{"id":"x","if_assignee":"main","status":"done"}}]'
   libellus plan --agent A --outline-file PATH [--parent ID]   (or --ops-file, --outline TEXT)
   libellus plan --agent A --replace PROJECT --outline TEXT    make the outline the project's whole list
   libellus board --agent A [--owner A] [--project ID] [--open_only false] [--include_archived]
@@ -32,7 +33,7 @@ USAGE
   libellus ls --agent A [--kind K] [--status S] [--limit N] [--offset N] [--before_id ID] [--bodies]
   libellus brief --agent A [--max_items N] [--host text|cursor]
                                               print the compaction brief as text
-  libellus promote --agent A --id I --scope SCOPE
+  libellus promote --agent A --id I [--scope SCOPE] [--target relatum|docs]
   libellus spend --agent A --task T [--step S] [--model M] [--tokens_in N] [--tokens_out N]
                  [--cache_read N] [--cache_write N] [--context N] [--key K] [--at TIME]
                  [--cost_micro_usd N] [--note TEXT]
@@ -40,8 +41,17 @@ USAGE
                                       whose key is already in that agent's ledger changes nothing
   libellus reading --limit weekly --percent 87 [--at 2026-11-29T06:28:00Z]
                                       record what the usage meter shows
-  libellus ledger [--agent A] [--task T] [--step S] [--limit NAME] [--json]
-                                      totals by agent, task, day; context sizes; projection
+  libellus ledger [--agent A] [--task T] [--step S] [--limit NAME] [--ablation] [--json]
+                                      totals by agent, task, day; context sizes; projection; KPIs
+  libellus outcome --task_id ID --risk_tier R0|R1|R2 --gen1_pass true|false [--gen2_pass true|false]
+                   [--rollback_count N] [--seam_reopens N] [--defects_mechanical N]
+                   [--defects_critic_confirmed N] [--defects_critic_false_pos N]
+                   [--wall_clock_sec N] [--committed_sha SHA] [--prefill_tokens N]
+                   [--decode_tokens N] [--playbooks_used P]... [--lenses_used L]...
+                   [--caught_by C]... [--at TIME] | --stdin
+                                      append opt-in task quality outcomes to outcomes.jsonl
+  libellus ablation [--risk_tier R0|R1|R2] [--json]
+                                      compute the 5 IDEA-16 quality KPIs & 30-task pruning report
   libellus ready [--json]             is the store set up? (one line; exit 0)
   libellus ledger --agent A --archive   move the ledger into archive/ and start a fresh one
   libellus hook --agent NAME [--host cursor|claude|generic]
@@ -143,6 +153,8 @@ pub fn run(args: &[String], as_mcp: bool) -> i32 {
             finish(crate::ledger_feed::spend_stdin(&text))
         }
         "ready" => crate::ready::run(&args[1..]),
+        "outcome" => finish_coded(crate::ablation::run_outcome_cli(&args[1..])),
+        "ablation" => finish_coded(crate::ablation::run_ablation_cli(&args[1..])),
         "hook-run" => crate::hook::run(&args[1..]),
         "board" if args[1..].iter().any(|a| a == "--html") => board_html(&args[1..]),
         "hook" => match crate::hook::from_argv(&args[1..]) {
@@ -259,6 +271,16 @@ fn finish(r: Result<Value, String>) -> i32 {
         Err(e) => {
             eprintln!("error: {e}");
             1
+        }
+    }
+}
+
+fn finish_coded(r: Result<Value, (i32, String)>) -> i32 {
+    match r {
+        Ok(v) => write_out(&format!("{}\n", v.to_json())),
+        Err((code, e)) => {
+            eprintln!("error: {e}");
+            code
         }
     }
 }

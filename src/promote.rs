@@ -1,4 +1,7 @@
-//! Promote one private note into a Relatum store.
+//! Promote one private note into a Relatum store (default) or into
+//! Git-tracked durable docs (`--target docs`: `docs/decisions/<slug>.md` for
+//! ratified `decision` notes and `docs/invariants.md` for `dead-end`
+//! invariants, `2.10.2` / `IDEA-15`).
 //!
 //! Relatum is not run and its crate is not copied. This writes the same
 //! markdown Relatum would: flat frontmatter (`kind`, `summary`, `author`,
@@ -13,6 +16,39 @@ use crate::note::{self, Note};
 use crate::store::{Locked, Store};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+
+/// Supported promotion targets.
+pub const TARGETS: &[&str] = &["relatum", "docs"];
+
+/// Promote a note to Relatum (default) or durable Git-tracked `docs`.
+pub fn promote_to(
+    agent: &str,
+    id: &str,
+    scope: Option<&str>,
+    target: Option<&str>,
+) -> Result<Value, String> {
+    match target.unwrap_or("relatum") {
+        "relatum" => {
+            let scope = scope
+                .filter(|s| !s.is_empty())
+                .ok_or("missing required argument: scope (required when target is relatum)")?;
+            promote(agent, id, scope)
+        }
+        "docs" => {
+            if scope.is_some_and(|s| !s.is_empty()) {
+                return Err(
+                    "scope is only for target relatum; drop scope when promoting to docs".into(),
+                );
+            }
+            promote_docs(agent, id)
+        }
+        other => Err(format!(
+            "target \"{}\" must be one of: {}",
+            fsx::clip(other, 40),
+            TARGETS.join(", ")
+        )),
+    }
+}
 
 pub fn promote(agent: &str, id: &str, scope: &str) -> Result<Value, String> {
     let store = Store::open()?;
@@ -52,6 +88,387 @@ pub fn promote(agent: &str, id: &str, scope: &str) -> Result<Value, String> {
         ("source", Value::String(source)),
         ("source_stamp", Value::String(written.source_stamp)),
     ]))
+}
+
+/// Export a ratified `decision` note to `<project>/docs/decisions/<slug>.md` or
+/// a ratified `dead-end` invariant to `<project>/docs/invariants.md`. Repeat
+/// calls for the same note are idempotent and write no duplicate entry.
+pub fn promote_docs(agent: &str, id: &str) -> Result<Value, String> {
+    let store = Store::open()?;
+    let note_path = note::note_path(&store, agent, id)?;
+    let _docs_lock = store.lock(Locked::Docs)?;
+    let _note_lock = if note_path.parent().is_some_and(|parent| parent.is_dir()) {
+        Some(store.lock(Locked::Notes(agent))?)
+    } else {
+        None
+    };
+    let mut note = note::load_one(&store, agent, id)?;
+    if !matches!(note.kind.as_str(), "decision" | "dead-end") {
+        return Err(format!(
+            "target \"docs\" exports ratified decision and dead-end notes; note \"{id}\" has kind \"{}\"",
+            note.kind
+        ));
+    }
+    if note.status != "resolved" {
+        return Err(format!(
+            "note \"{id}\" is {}; resolve it before promoting to docs",
+            note.status
+        ));
+    }
+    if note.superseded {
+        return Err(format!(
+            "note \"{id}\" is superseded; promote its replacement instead"
+        ));
+    }
+    let source = note::note_ref(agent, id);
+    let marker = format!("<!-- libellus:source={source} -->");
+    if let Some(existing) = note.promoted.clone() {
+        if !existing.starts_with("docs:") {
+            return Err(format!("note \"{id}\" is already promoted as {existing}"));
+        }
+        if let Some(reply) = check_existing_docs(&store, id, &note, &existing, &source, &marker)? {
+            return Ok(reply);
+        }
+    }
+    let slug = doc_slug(id);
+    let root = docs_root(&store)?;
+    let docs_dir = fsx::join_child(&root, &["docs"])?;
+    ensure_dir(&docs_dir)?;
+    if note.kind == "decision" {
+        export_decision_doc(
+            &docs_dir, &note_path, &mut note, agent, &slug, &source, &marker,
+        )
+    } else {
+        export_invariant_doc(
+            &docs_dir, &note_path, &mut note, agent, &slug, &source, &marker,
+        )
+    }
+}
+
+/// Repo root where Git-tracked `docs/` lives. When `LIBELLUS_DIR` points to an
+/// externalized scratch store (`IDEA-15` durability split), anchor `docs/` at
+/// the active Git repository root (walking up from CWD for `.git`, else CWD)
+/// rather than beside the external scratch store.
+fn docs_root(store: &Store) -> Result<PathBuf, String> {
+    let external =
+        std::env::var_os("LIBELLUS_DIR").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    if !external {
+        return Ok(store.project.clone());
+    }
+    let cwd =
+        std::env::current_dir().map_err(|e| format!("cannot read the working folder: {e}"))?;
+    let mut cur = cwd.as_path();
+    loop {
+        if fs::symlink_metadata(cur.join(".git")).is_ok() {
+            return Ok(cur.to_path_buf());
+        }
+        match cur.parent() {
+            Some(p) => cur = p,
+            None => return Ok(cwd),
+        }
+    }
+}
+
+fn doc_slug(id: &str) -> String {
+    let raw = id.replace('/', "-");
+    if fsx::reserved_name(&raw) {
+        format!("{raw}-doc")
+    } else {
+        raw
+    }
+}
+
+fn check_existing_docs(
+    store: &Store,
+    id: &str,
+    note: &Note,
+    existing: &str,
+    source: &str,
+    marker: &str,
+) -> Result<Option<Value>, String> {
+    let root = docs_root(store)?;
+    let docs_dir = fsx::join_child(&root, &["docs"])?;
+    if let Some(rel) = existing.strip_prefix("docs:decisions/") {
+        let decisions_dir = fsx::join_child(&docs_dir, &["decisions"])?;
+        let path = fsx::join_child(&decisions_dir, &[rel])?;
+        if matches!(fsx::file_kind(&path)?, fsx::FileKind::Regular { .. }) {
+            let text = fsx::read_strict(&path)?;
+            if text.contains(marker) {
+                return Ok(Some(docs_reply(
+                    id,
+                    existing,
+                    &path,
+                    &note::c1_stamp(&text),
+                    source,
+                    note.stamp.as_deref().unwrap_or(""),
+                    true,
+                )));
+            }
+        }
+    } else if existing.starts_with("docs:invariants.md") {
+        let path = fsx::join_child(&docs_dir, &["invariants.md"])?;
+        if matches!(fsx::file_kind(&path)?, fsx::FileKind::Regular { .. }) {
+            let text = fsx::read_strict(&path)?;
+            if text.contains(marker) {
+                return Ok(Some(docs_reply(
+                    id,
+                    existing,
+                    &path,
+                    &note::c1_stamp(&text),
+                    source,
+                    note.stamp.as_deref().unwrap_or(""),
+                    true,
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn export_decision_doc(
+    docs_dir: &Path,
+    note_path: &Path,
+    note: &mut Note,
+    agent: &str,
+    slug: &str,
+    source: &str,
+    marker: &str,
+) -> Result<Value, String> {
+    let decisions_dir = fsx::join_child(docs_dir, &["decisions"])?;
+    ensure_dir(&decisions_dir)?;
+    for n in 1..1000u32 {
+        let file_name = if n == 1 {
+            format!("{slug}.md")
+        } else {
+            format!("{slug}-{n}.md")
+        };
+        let path = fsx::join_child(&decisions_dir, &[&file_name])?;
+        fsx::refuse_special(&path)?;
+        let promoted_ref = format!("docs:decisions/{file_name}");
+        if matches!(fsx::file_kind(&path)?, fsx::FileKind::Regular { .. }) {
+            let existing_text = fsx::read_strict(&path)?;
+            if existing_text.contains(marker) {
+                if note.promoted.as_deref() != Some(promoted_ref.as_str()) {
+                    note.promoted = Some(promoted_ref.clone());
+                    let note_text = note.seal();
+                    fsx::write_atomic(note_path, note_text.as_bytes(), true)?;
+                }
+                return Ok(docs_reply(
+                    &note.id,
+                    &promoted_ref,
+                    &path,
+                    &note::c1_stamp(&existing_text),
+                    source,
+                    note.stamp.as_deref().unwrap_or(""),
+                    true,
+                ));
+            }
+            continue;
+        }
+        let mut after = note.clone();
+        after.promoted = Some(promoted_ref.clone());
+        let note_text = after.seal();
+        let source_stamp = after.stamp.clone().unwrap_or_default();
+        let doc_text = render_decision_doc(note, agent, source, &source_stamp, marker);
+        match fsx::write_atomic(&path, doc_text.as_bytes(), false) {
+            Ok(()) => {
+                if let Err(e) = fsx::write_atomic(note_path, note_text.as_bytes(), true) {
+                    return Err(format!(
+                        "Doc written at {} but the Libellus note at {} was not updated ({e}).",
+                        path.display(),
+                        note_path.display()
+                    ));
+                }
+                return Ok(docs_reply(
+                    &note.id,
+                    &promoted_ref,
+                    &path,
+                    &note::c1_stamp(&doc_text),
+                    source,
+                    &source_stamp,
+                    false,
+                ));
+            }
+            Err(e) if e.contains("already exists") => continue,
+            Err(e) => return Err(format!("decision doc \"{file_name}\" not written: {e}")),
+        }
+    }
+    Err("could not find a free decision doc filename".into())
+}
+
+fn export_invariant_doc(
+    docs_dir: &Path,
+    note_path: &Path,
+    note: &mut Note,
+    agent: &str,
+    slug: &str,
+    source: &str,
+    marker: &str,
+) -> Result<Value, String> {
+    let inv_path = fsx::join_child(docs_dir, &["invariants.md"])?;
+    fsx::refuse_special(&inv_path)?;
+    let promoted_ref = format!("docs:invariants.md#{slug}");
+    let existing = match fsx::file_kind(&inv_path)? {
+        fsx::FileKind::Missing => None,
+        fsx::FileKind::Regular { .. } => Some(fsx::read_strict(&inv_path)?),
+        _ => return Err(format!("{} is not a regular file", inv_path.display())),
+    };
+    if let Some(text) = &existing {
+        if text.contains(marker) {
+            if note.promoted.as_deref() != Some(promoted_ref.as_str()) {
+                note.promoted = Some(promoted_ref.clone());
+                let note_text = note.seal();
+                fsx::write_atomic(note_path, note_text.as_bytes(), true)?;
+            }
+            return Ok(docs_reply(
+                &note.id,
+                &promoted_ref,
+                &inv_path,
+                &note::c1_stamp(text),
+                source,
+                note.stamp.as_deref().unwrap_or(""),
+                true,
+            ));
+        }
+    }
+    let mut after = note.clone();
+    after.promoted = Some(promoted_ref.clone());
+    let note_text = after.seal();
+    let source_stamp = after.stamp.clone().unwrap_or_default();
+    let section = render_invariant_section(note, agent, slug, source, &source_stamp, marker);
+    let mut full = existing.unwrap_or_else(|| {
+        "# Project Invariants\n\nRatified dead-end invariants and guardrails promoted from Libellus.\n"
+            .to_string()
+    });
+    if !full.ends_with('\n') {
+        full.push('\n');
+    }
+    full.push('\n');
+    full.push_str(&section);
+    fsx::write_atomic(&inv_path, full.as_bytes(), true)
+        .map_err(|e| format!("cannot update {}: {e}", inv_path.display()))?;
+    if let Err(e) = fsx::write_atomic(note_path, note_text.as_bytes(), true) {
+        return Err(format!(
+            "Invariant written to {} but the Libellus note at {} was not updated ({e}).",
+            inv_path.display(),
+            note_path.display()
+        ));
+    }
+    Ok(docs_reply(
+        &note.id,
+        &promoted_ref,
+        &inv_path,
+        &note::c1_stamp(&full),
+        source,
+        &source_stamp,
+        false,
+    ))
+}
+
+fn docs_reply(
+    id: &str,
+    promoted: &str,
+    path: &Path,
+    stamp: &str,
+    source: &str,
+    source_stamp: &str,
+    unchanged: bool,
+) -> Value {
+    Value::obj(vec![
+        ("id", Value::str(id)),
+        ("target", Value::str("docs")),
+        ("promoted", Value::str(promoted)),
+        ("path", Value::String(path.display().to_string())),
+        ("ref", Value::str(promoted)),
+        ("stamp", Value::str(stamp)),
+        ("source", Value::str(source)),
+        ("source_stamp", Value::str(source_stamp)),
+        ("unchanged", Value::Bool(unchanged)),
+    ])
+}
+
+fn render_decision_doc(
+    note: &Note,
+    author: &str,
+    source: &str,
+    source_stamp: &str,
+    marker: &str,
+) -> String {
+    let date = note.created.get(..10).unwrap_or(&note.created);
+    let mut s = format!("# Decision: {}\n\n{marker}\n\n", note.summary);
+    s.push_str(&format!("- **Source:** `{source}`\n"));
+    s.push_str(&format!("- **Author:** `{author}`\n"));
+    s.push_str(&format!("- **Date:** {date}\n"));
+    if !note.tags.is_empty() {
+        s.push_str(&format!("- **Tags:** {}\n", note.tags.join(", ")));
+    }
+    if !note.evidence.is_empty() {
+        let ev: Vec<String> = note.evidence.iter().map(|e| format!("`{e}`")).collect();
+        s.push_str(&format!("- **Evidence:** {}\n", ev.join(", ")));
+    }
+    s.push_str(&format!("- **Source Stamp:** `{source_stamp}`\n\n"));
+    let body = if note.body.trim().is_empty() {
+        note.summary.as_str()
+    } else {
+        note.body.trim_end_matches('\n')
+    };
+    s.push_str(body);
+    s.push('\n');
+    s
+}
+
+fn render_invariant_section(
+    note: &Note,
+    author: &str,
+    slug: &str,
+    source: &str,
+    source_stamp: &str,
+    marker: &str,
+) -> String {
+    let date = note.created.get(..10).unwrap_or(&note.created);
+    let mut s = format!("## {}\n\n{marker}\n\n", note.summary);
+    s.push_str(&format!("- **ID:** `{slug}`\n"));
+    s.push_str(&format!(
+        "- **Source:** `{source}` | **Author:** `{author}` | **Date:** {date}\n"
+    ));
+    if let Some(c) = &note.capsule {
+        s.push_str(&format!(
+            "- **Failure Class:** `{}` | **Attempt:** `{}` | **Next Role:** `{}`\n",
+            c.failure_class, c.attempt, c.next_role
+        ));
+        if let Some(v) = &c.causal_fact {
+            s.push_str(&format!("- **Causal Fact:** {v}\n"));
+        }
+        if let Some(v) = &c.forbidden_dead_end {
+            s.push_str(&format!("- **Forbidden Dead-End:** {v}\n"));
+        }
+        if let Some(v) = &c.guardrail {
+            s.push_str(&format!("- **Guardrail:** {v}\n"));
+        }
+        if let Some(v) = &c.failing_command {
+            s.push_str(&format!("- **Failing Command:** `{v}`\n"));
+        }
+        if let Some(v) = &c.error_signature {
+            s.push_str(&format!("- **Error Signature:** `{v}`\n"));
+        }
+        if !c.target_scope.is_empty() {
+            s.push_str(&format!(
+                "- **Target Scope:** {}\n",
+                c.target_scope.join(", ")
+            ));
+        }
+    }
+    if !note.evidence.is_empty() {
+        let ev: Vec<String> = note.evidence.iter().map(|e| format!("`{e}`")).collect();
+        s.push_str(&format!("- **Evidence:** {}\n", ev.join(", ")));
+    }
+    s.push_str(&format!("- **Source Stamp:** `{source_stamp}`\n"));
+    if !note.body.trim().is_empty() {
+        s.push('\n');
+        s.push_str(note.body.trim_end_matches('\n'));
+        s.push('\n');
+    }
+    s
 }
 
 fn relatum_kind(note: &Note) -> Result<&'static str, String> {
@@ -356,6 +773,7 @@ mod tests {
             superseded: false,
             lane: None,
             renewed: None,
+            capsule: None,
             body: String::new(),
             stamp: None,
             drifted: false,

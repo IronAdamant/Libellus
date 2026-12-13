@@ -1,10 +1,12 @@
 //! Libellus: a private notepad and number ledger for each AI agent.
 //! Standard library only. See SPEC.md for the format and README.md for what is built.
 
+pub mod ablation;
 pub mod age;
 pub mod board;
 pub mod board_view;
 pub mod brief;
+pub mod capsule;
 pub mod check;
 pub mod cli;
 pub mod doctor;

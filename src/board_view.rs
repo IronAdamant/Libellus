@@ -200,8 +200,14 @@ pub fn section(
             .as_ref()
             .map(|w| format!(" (waits on {w})"))
             .unwrap_or_default();
+        let edges_str = if t.edges.is_empty() {
+            String::new()
+        } else {
+            let list: Vec<String> = t.edges.iter().map(board::Edge::format).collect();
+            format!(" [{}]", list.join(", "))
+        };
         text.push_str(&format!(
-            "- {} {}: {}{waits}{}\n",
+            "- {} {}: {}{waits}{edges_str}{}\n",
             board::mark(&t.status),
             path,
             t.title,
@@ -214,6 +220,12 @@ pub fn section(
             ("path", Value::String(path)),
             ("updated", Value::str(&t.updated)),
         ];
+        if !t.edges.is_empty() {
+            row.push((
+                "edges",
+                Value::Array(t.edges.iter().map(|e| Value::String(e.format())).collect()),
+            ));
+        }
         if stale(t) {
             row.push(("stale", Value::Bool(true)));
         }

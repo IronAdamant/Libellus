@@ -66,6 +66,7 @@ pub struct Add<'a> {
     pub owner: Option<&'a str>,
     pub status: Option<&'a str>,
     pub waits_on: Option<&'a str>,
+    pub edges: Option<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -75,8 +76,10 @@ pub struct Set<'a> {
     pub title: Option<&'a str>,
     pub parent: Option<&'a str>,
     pub owner: Option<&'a str>,
+    pub if_assignee: Option<&'a str>,
     pub outcome: Option<&'a str>,
     pub waits_on: Option<&'a str>,
+    pub edges: Option<Vec<String>>,
     pub evidence: Option<Vec<String>>,
 }
 
@@ -128,7 +131,14 @@ impl Engine {
         board::validate_title(a.title)?;
         if let Some(w) = a.waits_on.filter(|w| !w.is_empty()) {
             note::validate_outcome(w).map_err(|e| e.replacen("outcome", "waits_on", 1))?;
+            if let Some(res) = board::parse_typed_waits_on(w) {
+                res?;
+            }
         }
+        let edges = match &a.edges {
+            Some(raw) => board::parse_edges(raw, a.id)?,
+            None => Vec::new(),
+        };
         let owner = a.owner.unwrap_or(&self.agent).to_string();
         board::check_agent(&owner, "owner")?;
         let status = a.status.unwrap_or("todo");
@@ -172,6 +182,22 @@ impl Engine {
                 }
             }
         };
+        if let Some(bad) = edges.iter().find(|e| e.target == id) {
+            return Err(format!(
+                "task \"{id}\" cannot have a {} edge to itself",
+                bad.kind
+            ));
+        }
+        if let Some(w) = a.waits_on.filter(|w| !w.is_empty()) {
+            if let Some(Ok(edge)) = board::parse_typed_waits_on(w) {
+                if edge.target == id {
+                    return Err(format!(
+                        "task \"{id}\" cannot have a {} edge to itself",
+                        edge.kind
+                    ));
+                }
+            }
+        }
         let closed = !is_open(status);
         let t = Task {
             id: id.clone(),
@@ -187,6 +213,7 @@ impl Engine {
             closed_by: closed.then(|| self.agent.clone()),
             outcome: None,
             waits_on: a.waits_on.filter(|w| !w.is_empty()).map(String::from),
+            edges,
             evidence: Vec::new(),
             extra: Vec::new(),
         };
@@ -211,11 +238,21 @@ impl Engine {
             && s.owner.is_none()
             && s.outcome.is_none()
             && s.waits_on.is_none()
+            && s.edges.is_none()
             && s.evidence.is_none()
         {
             return Err(
-                "set needs at least one of status, title, parent, owner, outcome, waits_on, evidence".into(),
+                "set needs at least one of status, title, parent, owner, outcome, waits_on, edges, evidence".into(),
             );
+        }
+        if let Some(expected) = s.if_assignee {
+            board::check_agent(expected, "if_assignee")?;
+            if old.owner != expected {
+                return Err(format!(
+                    "lease mismatch on task \"{id}\": current owner is \"{}\", expected if_assignee \"{expected}\"",
+                    old.owner
+                ));
+            }
         }
         if let Some(title) = s.title {
             board::validate_title(title)?;
@@ -231,8 +268,21 @@ impl Engine {
         if let Some(w) = s.waits_on {
             if !w.is_empty() {
                 note::validate_outcome(w).map_err(|e| e.replacen("outcome", "waits_on", 1))?;
+                if let Some(res) = board::parse_typed_waits_on(w) {
+                    let edge = res?;
+                    if edge.target == id {
+                        return Err(format!(
+                            "task \"{id}\" cannot have a {} edge to itself",
+                            edge.kind
+                        ));
+                    }
+                }
             }
         }
+        let parsed_edges = match &s.edges {
+            Some(raw) => Some(board::parse_edges(raw, Some(&id))?),
+            None => None,
+        };
         if let Some(ev) = &s.evidence {
             if let Some(bad) = ev.iter().find(|p| !note::valid_pointer(p)) {
                 return Err(format!(
@@ -267,6 +317,9 @@ impl Engine {
             }
             if let Some(w) = s.waits_on {
                 t.waits_on = (!w.is_empty()).then(|| w.to_string());
+            }
+            if let Some(edges) = parsed_edges {
+                t.edges = edges;
             }
             if let Some(ev) = &s.evidence {
                 let mut seen: Vec<String> = Vec::new();
@@ -469,6 +522,45 @@ impl Engine {
                 cur = next;
             }
         }
+        // Validate typed edge targets on touched tasks, check no surviving task
+        // references a removed task, and enforce acyclicity across the board.
+        for id in &touched {
+            let Some(t) = self.board.get(id) else {
+                continue;
+            };
+            for edge in &t.edges {
+                if !self.board.tasks.contains_key(&edge.target) {
+                    return Err(format!(
+                        "task \"{id}\" has edge {} naming missing task \"{}\"",
+                        edge.format(),
+                        edge.target
+                    ));
+                }
+            }
+            if let Some(w) = &t.waits_on {
+                if let Some(Ok(edge)) = board::parse_typed_waits_on(w) {
+                    if !self.board.tasks.contains_key(&edge.target) {
+                        return Err(format!(
+                            "task \"{id}\" waits_on {} naming missing task \"{}\"",
+                            edge.format(),
+                            edge.target
+                        ));
+                    }
+                }
+            }
+        }
+        for removed in &self.report.removed {
+            for t in self.board.tasks.values() {
+                if let Some(edge) = t.edges.iter().find(|e| e.target == *removed) {
+                    return Err(format!(
+                        "cannot remove \"{removed}\": task \"{}\" references it via {}",
+                        t.id,
+                        edge.format()
+                    ));
+                }
+            }
+        }
+        self.board.check_edge_cycles()?;
         Ok(())
     }
 
@@ -537,6 +629,7 @@ impl Engine {
                         owner: None,
                         status: Some(item.status.unwrap_or("todo")),
                         waits_on: None,
+                        edges: None,
                     })
                     .map_err(|e| format!("outline line {}: {e}", item.line))?,
             };
@@ -756,6 +849,7 @@ pub fn apply_outline(
                 owner: None,
                 status: Some(item.status.unwrap_or("todo")),
                 waits_on: None,
+                edges: None,
             })
             .map_err(|err| format!("outline line {}: {err}", item.line))?;
         stack.push(id);
@@ -785,6 +879,7 @@ fn apply_op(e: &mut Engine, op: &Value) -> Result<(), String> {
                 owner: field_str(v, "owner"),
                 status: field_str(v, "status"),
                 waits_on: field_str(v, "waits_on"),
+                edges: field_list(v, "edges"),
             })
             .map(|_| ())
         }
@@ -796,8 +891,10 @@ fn apply_op(e: &mut Engine, op: &Value) -> Result<(), String> {
                 title: field_str(v, "title"),
                 parent: field_str(v, "parent"),
                 owner: field_str(v, "owner"),
+                if_assignee: field_str(v, "if_assignee"),
                 outcome: field_str(v, "outcome"),
                 waits_on: field_str(v, "waits_on"),
+                edges: field_list(v, "edges"),
                 evidence: field_list(v, "evidence"),
             })
         }

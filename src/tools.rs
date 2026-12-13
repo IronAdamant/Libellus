@@ -55,7 +55,7 @@ const fn one_of(
     }
 }
 
-const AGENT: Param = req("agent", Kind::Str, "Your agent name (main, sub-2).");
+const AGENT: Param = req("agent", Kind::Str, "Agent slug.");
 
 const NOTE_ID: Param = req("id", Kind::Str, "Note id.");
 
@@ -63,114 +63,100 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "libellus_note",
         group: "core",
-        description: "Write private notes as you work: decisions, dead ends, findings, open questions. kind context is your one current state: a new one (one per call) retires the older. Pass notes to write several in one call; a bad note is refused alone (refused).",
+        description: "Write private notes (decision, dead-end, finding, question, context). context is your state slot. notes writes a batch.",
         params: &[
             AGENT,
             opt(
                 "notes",
                 Kind::Batch(NOTE_FIELDS, crate::note_cmd::MAX_BATCH),
-                "Batch, instead of the single-note fields below.",
+                "Batch instead of single fields.",
             ),
-            one_of("kind", false, "Required without notes.", note::KINDS),
+            one_of("kind", false, "Note kind.", note::KINDS),
             opt(
                 "summary",
                 Kind::Str,
-                "One line, up to 200 characters (longer: cut at a word, kept whole in body). Required without notes.",
+                "One line, up to 200 characters (longer: cut at a word, kept whole in body).",
             ),
-            opt("body", Kind::Str, "Detail, under about 300 words."),
-            opt("id", Kind::Str, "Slug, one or two segments (a/b). Default: from summary."),
-            one_of(
-                "status",
-                false,
-                "Default: open for a question, else resolved.",
-                note::STATUSES,
-            ),
-            opt(
-                "evidence",
-                Kind::StrList,
-                "Pointers as tool:reference (trammel:plan-3/step-2), not copies.",
-            ),
+            opt("body", Kind::Str, "Detail."),
+            opt("id", Kind::Str, "Slug (a or a/b)."),
+            one_of("status", false, "Default open for question.", note::STATUSES),
+            opt("evidence", Kind::StrList, "tool:ref pointers."),
             opt("tags", Kind::StrList, "Tag slugs."),
             opt("lane", Kind::Str, "Lane slug."),
-            opt("supersedes", Kind::StrList, "Ids this replaces: retired now."),
+            opt("supersedes", Kind::StrList, "Ids retired now."),
+            opt("capsule", Kind::Object(CAPSULE_FIELDS), "FailureCapsule (dead-end)."),
         ],
         run: crate::note_cmd::add,
     },
     Tool {
         name: "libellus_get",
         group: "core",
-        description: "Read one of your notes in full, by id. drifted: edited outside Libellus.",
+        description: "Read one private note in full by id; flags external edits as drifted.",
         params: &[AGENT, NOTE_ID],
         run: note_get,
     },
     Tool {
         name: "libellus_resolve",
         group: "core",
-        description: "Close notes: mark resolved, append a one-line outcome. Pass items to close several in one call; a bad item is refused alone (refused). A resolved note changes only with supersede or an outcome starting SUPERSEDED: or REVERSED:.",
+        description: "Close notes with a one-line outcome; items closes a batch. Resolved notes need supersede or SUPERSEDED:/REVERSED:.",
         params: &[
             AGENT,
             opt(
                 "items",
                 Kind::Batch(RESOLVE_FIELDS, crate::note_cmd::MAX_BATCH),
-                "Batch, instead of id and outcome.",
+                "Batch of {id,outcome}.",
             ),
-            opt("id", Kind::Str, "Required without items."),
-            opt(
-                "outcome",
-                Kind::Str,
-                "One line, up to 200 characters. Required without items.",
-            ),
-            opt("supersede", Kind::Bool, "Mark the note replaced."),
-            opt("lane", Kind::Str, "Close its open questions."),
-            opt("keep", Kind::StrList, "Question ids to ask again later."),
+            opt("id", Kind::Str, "Note id."),
+            opt("outcome", Kind::Str, "One line, <=200 chars."),
+            opt("supersede", Kind::Bool, "Mark replaced."),
+            opt("lane", Kind::Str, "Close lane questions."),
+            opt("keep", Kind::StrList, "Renew open questions."),
         ],
         run: crate::note_cmd::resolve,
     },
     Tool {
         name: "libellus_ls",
         group: "core",
-        description: "List your notes: the newest page, oldest first. total is the full count.",
+        description: "List notes: newest page, oldest first, with total count.",
         params: &[
             AGENT,
             one_of("kind", false, "", note::KINDS),
             one_of("status", false, "", note::STATUSES),
             opt("limit", Kind::UInt, "Default 50."),
-            opt("offset", Kind::UInt, "Skip this many newest. Prefer before_id."),
-            opt("before_id", Kind::Str, "Next page: next_before_id from the last one."),
-            opt("bodies", Kind::Bool, "Bodies too, up to 4000 characters."),
+            opt("offset", Kind::UInt, "Skip newest; prefer before_id."),
+            opt("before_id", Kind::Str, "Cursor from next_before_id."),
+            opt("bodies", Kind::Bool, "Include bodies (<=4000 chars)."),
         ],
         run: note_ls,
     },
     Tool {
         name: "libellus_brief",
         group: "core",
-        description: "Call at session start and after compaction, before other work: your state, board tasks, open questions, decisions, dead ends, findings and costs, as a short text.",
-        params: &[
-            AGENT,
-            opt("max_items", Kind::UInt, "Per section. Default 5, at most 50."),
-        ],
+        description: "Session-start/post-compaction brief: state, board tasks, questions, decisions, dead ends, findings and costs.",
+        params: &[AGENT, opt("max_items", Kind::UInt, "Per section (<=50).")],
         run: brief,
     },
     Tool {
         name: "libellus_promote",
         group: "core",
-        description: "Share one note with the swarm: write it into Relatum with its source, record the new id, return its ref and stamp. Resolve an open question first. A repeat call writes nothing.",
+        description: "Share a note to Relatum (default) or Git-tracked docs/decisions & docs/invariants.md (target=docs).",
         params: &[
             AGENT,
             NOTE_ID,
-            req("scope", Kind::Str, "Relatum scope (net, _shared)."),
+            opt("scope", Kind::Str, "Relatum scope."),
+            one_of("target", false, "relatum or docs.", promote::TARGETS),
         ],
         run: promote_note,
     },
     Tool {
         name: "libellus_spend",
         group: "ledger",
-        description: "Record tokens and cost you know for one step; Libellus only adds up. Or, with limit and percent, the usage meter as the owner read it (weekly 87).",
+        description: "Record step tokens/cost, or a usage meter reading with limit and percent.",
         params: &[
             AGENT,
-            opt("limit", Kind::Str, "Meter: weekly."),
+            opt("limit", Kind::Str, "Meter name."),
             opt("percent", Kind::UInt, ""),
-            opt("task", Kind::Str, "Task slug. Required for tokens and cost."),
+            opt("task", Kind::Str, "Task slug."),
             opt("step", Kind::Str, "Step slug."),
             opt("model", Kind::Str, ""),
             opt("tokens_in", Kind::UInt, ""),
@@ -178,9 +164,9 @@ pub static TOOLS: &[Tool] = &[
             opt("cache_read", Kind::UInt, ""),
             opt("cache_write", Kind::UInt, ""),
             opt("context", Kind::UInt, ""),
-            opt("key", Kind::Str, "A repeat of a key changes nothing."),
-            opt("at", Kind::Str, "UTC time. Default now."),
-            opt("cost_micro_usd", Kind::UInt, "Millionths of a US dollar."),
+            opt("key", Kind::Str, "Idempotency key."),
+            opt("at", Kind::Str, "UTC time."),
+            opt("cost_micro_usd", Kind::UInt, "Micro-USD."),
             opt("note", Kind::Str, "One line."),
         ],
         run: spend,
@@ -188,52 +174,45 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "libellus_ledger",
         group: "ledger",
-        description: "Spend by agent, task and day, each agent's context size, and when the limit is reached. archive moves one agent's ledger aside when spend says it is full.",
+        description: "Spend by agent/task/day, context sizes, meter projection, archive, or opt-in ablation KPIs.",
         params: &[
-            opt("agent", Kind::Str, "Omit to sum every agent."),
+            opt("agent", Kind::Str, "Omit for all agents."),
             opt("task", Kind::Str, ""),
             opt("step", Kind::Str, ""),
-            opt("limit", Kind::Str, "Meter. Default: latest."),
+            opt("limit", Kind::Str, "Meter name."),
             opt("archive", Kind::Bool, "With agent only."),
+            opt("ablation", Kind::Bool, "Quality KPI report."),
         ],
         run: ledger_report,
     },
     Tool {
         name: "libellus_doctor",
         group: "core",
-        description: "Diagnose the setup and read every note, ledger and board file for damage. Returns ok and checks [{name, ok, detail, fix}]. Read-only unless fix.",
-        params: &[opt(
-            "fix",
-            Kind::Bool,
-            "Remove old temp files and 1.3 lock files.",
-        )],
+        description: "Diagnose setup and scan every note, ledger and board file. Read-only unless fix.",
+        params: &[opt("fix", Kind::Bool, "Reap stale temps/1.3 locks.")],
         run: crate::doctor::run,
     },
     Tool {
         name: "libellus_plan",
         group: "board",
-        description: "Change the shared task board, every agent's working list, in one call. ops (applied in order): {add:{title,...}}, {set:{id,...}}, {remove:id}. outline: a markdown checkbox tree, two spaces per level: - [ ] todo, [~] doing, [!] blocked, [x] done, [-] dropped. One bad op writes nothing. A parent closes when its children are done or dropped; a task with an open child cannot be done. Tick several tasks per call.",
+        description: "Update shared board atomically. ops: {add},{set},{remove} (typed edges, if_assignee lease). outline: - [ ] todo, [~] doing, [!] blocked, [x] done, [-] dropped.",
         params: &[
             AGENT,
             opt("ops", Kind::Objects(OP_FIELDS, crate::plan::MAX_OPS), ""),
-            opt("outline", Kind::Str, "Ids come back in added."),
-            opt("parent", Kind::Str, "Task the outline goes under. Omit for projects."),
-            opt(
-                "replace",
-                Kind::Str,
-                "Project id: outline becomes its whole list (plain lines ok); same titles kept, rest dropped.",
-            ),
+            opt("outline", Kind::Str, "Checkbox tree."),
+            opt("parent", Kind::Str, "Outline parent."),
+            opt("replace", Kind::Str, "Replace project list."),
         ],
         run: crate::plan::run,
     },
     Tool {
         name: "libellus_board",
         group: "board",
-        description: "Read the shared task board: what is waiting, what is running, what is blocked on what. A checkbox tree with counts; open tasks only by default.",
+        description: "Read the shared task board as a checkbox tree with counts (open tasks by default).",
         params: &[
             AGENT,
             opt("owner", Kind::Str, ""),
-            opt("project", Kind::Str, "Top-level task id."),
+            opt("project", Kind::Str, "Project id."),
             opt("open_only", Kind::Bool, "Default true."),
             opt("include_archived", Kind::Bool, ""),
         ],
@@ -243,6 +222,32 @@ pub static TOOLS: &[Tool] = &[
 
 // Batch item fields carry no docs: the single form and the parent's
 // description already say what each field is.
+
+pub(crate) const CAPSULE_FIELDS: &[Param] = &[
+    req("attempt", Kind::Str, ""),
+    one_of("failure_class", true, "", crate::capsule::FAILURE_CLASSES),
+    one_of("next_role", true, "", crate::capsule::NEXT_ROLES),
+    req("brief_attribution_checked", Kind::Bool, ""),
+    opt("failing_command", Kind::Str, ""),
+    opt("error_signature", Kind::Str, ""),
+    opt("causal_fact", Kind::Str, ""),
+    opt("forbidden_dead_end", Kind::Str, ""),
+    opt("guardrail", Kind::Str, ""),
+    opt("target_scope", Kind::StrList, ""),
+];
+
+const CAPSULE_BATCH_FIELDS: &[Param] = &[
+    req("attempt", Kind::Str, ""),
+    req("failure_class", Kind::Str, ""),
+    req("next_role", Kind::Str, ""),
+    req("brief_attribution_checked", Kind::Bool, ""),
+    opt("failing_command", Kind::Str, ""),
+    opt("error_signature", Kind::Str, ""),
+    opt("causal_fact", Kind::Str, ""),
+    opt("forbidden_dead_end", Kind::Str, ""),
+    opt("guardrail", Kind::Str, ""),
+    opt("target_scope", Kind::StrList, ""),
+];
 
 pub(crate) const NOTE_FIELDS: &[Param] = &[
     one_of("kind", true, "", note::KINDS),
@@ -254,6 +259,7 @@ pub(crate) const NOTE_FIELDS: &[Param] = &[
     opt("tags", Kind::StrList, ""),
     opt("lane", Kind::Str, ""),
     opt("supersedes", Kind::StrList, ""),
+    opt("capsule", Kind::Object(CAPSULE_BATCH_FIELDS), ""),
 ];
 
 pub(crate) const RESOLVE_FIELDS: &[Param] = &[
@@ -265,35 +271,30 @@ pub(crate) const RESOLVE_FIELDS: &[Param] = &[
 const ADD_FIELDS: &[Param] = &[
     req("title", Kind::Str, ""),
     opt("id", Kind::Str, ""),
-    opt("parent", Kind::Str, "Omit for a project."),
-    opt("owner", Kind::Str, "Default: you."),
+    opt("parent", Kind::Str, ""),
+    opt("owner", Kind::Str, ""),
     one_of("status", false, "", crate::board::STATUSES),
     opt("waits_on", Kind::Str, ""),
+    opt("edges", Kind::StrList, ""),
 ];
 
 const SET_FIELDS: &[Param] = &[
     req("id", Kind::Str, ""),
     one_of("status", false, "", crate::board::STATUSES),
     opt("title", Kind::Str, ""),
-    opt("parent", Kind::Str, "\"\" makes it a project."),
+    opt("parent", Kind::Str, ""),
     opt("owner", Kind::Str, ""),
-    opt("outcome", Kind::Str, "One line. \"\" clears it."),
-    opt("waits_on", Kind::Str, "A task id or a line. \"\" clears."),
-    opt(
-        "evidence",
-        Kind::StrList,
-        "tool:reference. Replaces the list.",
-    ),
+    opt("if_assignee", Kind::Str, ""),
+    opt("outcome", Kind::Str, ""),
+    opt("waits_on", Kind::Str, ""),
+    opt("edges", Kind::StrList, ""),
+    opt("evidence", Kind::StrList, ""),
 ];
 
 const OP_FIELDS: &[Param] = &[
     opt("add", Kind::Object(ADD_FIELDS), ""),
     opt("set", Kind::Object(SET_FIELDS), ""),
-    opt(
-        "remove",
-        Kind::Str,
-        "Delete a childless todo task. Else set status dropped.",
-    ),
+    opt("remove", Kind::Str, "Delete childless todo."),
 ];
 
 fn note_get(a: &Args) -> Result<Value, String> {
@@ -331,6 +332,9 @@ pub fn note_full(n: &Note) -> Value {
     }
     if let Some(pr) = &n.promoted {
         p.push(("promoted", Value::str(pr)));
+    }
+    if let Some(c) = &n.capsule {
+        p.push(("capsule", c.to_value()));
     }
     push_lane(&mut p, n);
     push_stamp(&mut p, n);
@@ -384,6 +388,9 @@ fn note_value(n: &Note, body: bool) -> Value {
     }
     if let Some(pr) = &n.promoted {
         p.push(("promoted", Value::str(pr)));
+    }
+    if let Some(c) = &n.capsule {
+        p.push(("capsule", c.to_value()));
     }
     push_lane(&mut p, n);
     push_stamp(&mut p, n);
@@ -538,6 +545,7 @@ fn cursor_rank(all: &[Note], cursor: &str) -> Result<usize, String> {
         superseded: false,
         lane: None,
         renewed: None,
+        capsule: None,
         body: String::new(),
         stamp: None,
         drifted: false,
@@ -555,10 +563,11 @@ fn brief(a: &Args) -> Result<Value, String> {
 }
 
 fn promote_note(a: &Args) -> Result<Value, String> {
-    promote::promote(
+    promote::promote_to(
         a.str("agent").unwrap_or_default(),
         a.str("id").unwrap_or_default(),
-        a.str("scope").unwrap_or_default(),
+        a.str("scope"),
+        a.str("target"),
     )
 }
 
@@ -566,9 +575,21 @@ fn spend(a: &Args) -> Result<Value, String> {
     crate::ledger_cmd::spend(a)
 }
 
-/// Totals, or with `archive` set, move one agent's ledger aside. The agent
-/// is optional for totals, so `LIBELLUS_AGENT` fills it only for archive.
+/// Totals, opt-in ablation KPI report, or with `archive` set, move one agent's
+/// ledger aside. The agent is optional for totals, so `LIBELLUS_AGENT` fills
+/// it only for archive.
 fn ledger_report(a: &Args) -> Result<Value, String> {
+    if a.bool("ablation") == Some(true) {
+        if a.bool("archive") == Some(true)
+            || a.has("agent")
+            || a.has("task")
+            || a.has("step")
+            || a.has("limit")
+        {
+            return Err("ablation stands alone; drop archive, agent, task, step and limit".into());
+        }
+        return crate::ablation::report_from_cwd(None);
+    }
     if a.bool("archive") != Some(true) {
         return crate::ledger_cmd::report(a);
     }

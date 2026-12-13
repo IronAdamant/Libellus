@@ -138,6 +138,9 @@ pub fn scan(store: &Store) -> Result<Scan, String> {
         find_temps(&store.agent_dir(&agent)?, &mut strays);
     }
     let (board_tasks, archived_projects) = check_board(store, &mut problems, &mut warnings);
+    if let Err(e) = crate::ablation::load(store) {
+        problems.push(e);
+    }
     if let Ok(dir) = crate::board::board_dir(store) {
         find_temps(&dir, &mut strays);
     }

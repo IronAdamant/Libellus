@@ -320,6 +320,17 @@ fn details(h: &mut String, t: &Task) {
     if let Some(w) = &t.waits_on {
         h.push_str(&format!("<div class=\"meta\">Waits on: {}</div>\n", esc(w)));
     }
+    if !t.edges.is_empty() {
+        let list: Vec<String> = t
+            .edges
+            .iter()
+            .map(|e| format!("<code>{}</code>", esc(&e.format())))
+            .collect();
+        h.push_str(&format!(
+            "<div class=\"meta\">Edges: {}</div>\n",
+            list.join(", ")
+        ));
+    }
     if let Some(o) = &t.outcome {
         h.push_str(&format!("<div class=\"meta\">Outcome: {}</div>\n", esc(o)));
     }

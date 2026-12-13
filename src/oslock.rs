@@ -77,9 +77,58 @@ impl FileLock {
         }
     }
 
+    /// Take the lock at `path`, or return `Ok(None)` when the OS denies opening
+    /// or locking it because of `PermissionDenied` or `ReadOnlyFilesystem`
+    /// (Ring-1 read-only sandbox fallback). Symlinks, non-regular files and
+    /// active lock contention still return `Err`.
+    pub fn acquire_or_readonly(
+        path: &Path,
+        wait: Duration,
+        holder: &str,
+    ) -> Result<Option<FileLock>, String> {
+        let start = Instant::now();
+        let mut pause = Duration::from_millis(1);
+        loop {
+            let Some(file) = open_or_readonly(path)? else {
+                return Ok(None);
+            };
+            loop {
+                match sys::try_lock(&file) {
+                    Ok(()) => {
+                        return Ok(Some(FileLock {
+                            file,
+                            path: path.to_path_buf(),
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if is_readonly_error(&e) => return Ok(None),
+                    Err(e) if sys::busy(&e) => break,
+                    Err(e) => return Err(format!("cannot lock {}: {e}", path.display())),
+                }
+            }
+            if start.elapsed() >= wait {
+                return Err(format!(
+                    "{} is locked by another {holder} process. Retry shortly.",
+                    path.display()
+                ));
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(10));
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// True when the OS denied write/lock creation due to permissions or a
+/// read-only filesystem (`IDEA-05` Ring-1 sandbox).
+pub(crate) fn is_readonly_error(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    )
 }
 
 impl Drop for FileLock {
@@ -93,21 +142,34 @@ impl Drop for FileLock {
 /// Open the lock file read-write, creating it when missing. A symlink or a
 /// non-regular file at `path` is refused rather than followed.
 fn open(path: &Path) -> Result<File, String> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => {
-            return Err(format!(
-                "lock file {} is a symlink; refusing to follow it",
-                path.display()
-            ))
-        }
-        Ok(m) if !m.is_file() => {
-            return Err(format!(
-                "lock file {} is not a regular file; refusing to open it",
-                path.display()
-            ))
-        }
-        _ => {}
+    check_lock_path(path)?;
+    open_rw(path).map_err(|e| format!("cannot open lock file {}: {e}", path.display()))
+}
+
+fn open_or_readonly(path: &Path) -> Result<Option<File>, String> {
+    check_lock_path(path)?;
+    match open_rw(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if is_readonly_error(&e) => Ok(None),
+        Err(e) => Err(format!("cannot open lock file {}: {e}", path.display())),
     }
+}
+
+fn check_lock_path(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(format!(
+            "lock file {} is a symlink; refusing to follow it",
+            path.display()
+        )),
+        Ok(m) if !m.is_file() => Err(format!(
+            "lock file {} is not a regular file; refusing to open it",
+            path.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn open_rw(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -116,7 +178,6 @@ fn open(path: &Path) -> Result<File, String> {
         opts.mode(0o600);
     }
     opts.open(path)
-        .map_err(|e| format!("cannot open lock file {}: {e}", path.display()))
 }
 
 #[cfg(unix)]

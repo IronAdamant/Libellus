@@ -710,16 +710,19 @@ pub fn read_summed(store: &Store, agent: &str) -> Result<Summed, String> {
 
 /// Read one agent's ledger under its lock and refresh `ledger.meta` when the
 /// file is a clean sum. Brief and ledger use this so the next spend can skip
-/// the parse. A hard read error is returned as-is; callers that must stay up
-/// (the brief) turn it into `ledger_error`.
+/// the parse. When lock creation fails with `PermissionDenied` or
+/// `ReadOnlyFilesystem` (Ring-1 read-only sandbox), falls back to lockless
+/// read-only parsing without touching `ledger.meta`. A hard read error is
+/// returned as-is; callers that must stay up (the brief) turn it into
+/// `ledger_error`.
 pub fn load_report(store: &Store, agent: &str) -> Result<Summed, String> {
     let path = store.ledger_path(agent)?;
     if matches!(fsx::file_kind(&path)?, fsx::FileKind::Missing) {
         return Ok(Summed::empty());
     }
-    let _lock = store.lock(Locked::Ledger(agent))?;
+    let lock = store.lock_or_readonly(Locked::Ledger(agent))?;
     let summed = read_summed(store, agent)?;
-    if summed.overflow_line.is_none() && !summed.torn {
+    if lock.is_some() && summed.overflow_line.is_none() && !summed.torn {
         let _ = ledger_meta::store_entries(&path, &summed.entries);
     }
     Ok(summed)

@@ -21,6 +21,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const STATUSES: &[&str] = &["todo", "doing", "blocked", "done", "dropped"];
+/// Typed board dependency/provenance edge kinds (`#158`).
+pub const EDGE_KINDS: &[&str] = &[
+    "blocks",
+    "validates",
+    "discovered-from",
+    "root-cause",
+    "supersedes",
+];
 /// The kanban columns, in order. Dropped tasks are shown apart, collapsed.
 pub const COLUMNS: &[&str] = &["todo", "doing", "blocked", "done"];
 /// A project is depth 1. Its deepest task is at most depth 6.
@@ -45,6 +53,78 @@ pub fn mark(status: &str) -> &'static str {
     }
 }
 
+/// A typed directed edge from one task to another (`<kind>:<target>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edge {
+    pub kind: String,
+    pub target: String,
+}
+
+impl Edge {
+    pub fn parse(raw: &str) -> Result<Edge, String> {
+        let Some((kind, target)) = raw.split_once(':') else {
+            return Err(format!(
+                "bad edge \"{}\": use <kind>:<task-id> where kind is one of: {}",
+                fsx::clip(raw, 60),
+                EDGE_KINDS.join(", ")
+            ));
+        };
+        if !EDGE_KINDS.contains(&kind) {
+            return Err(format!(
+                "bad edge kind \"{}\" in \"{}\": must be one of: {}",
+                fsx::clip(kind, 40),
+                fsx::clip(raw, 60),
+                EDGE_KINDS.join(", ")
+            ));
+        }
+        if !valid_task_id(target) {
+            return Err(format!(
+                "bad edge target \"{}\" in \"{}\": must be a task id",
+                fsx::clip(target, 60),
+                fsx::clip(raw, 60)
+            ));
+        }
+        Ok(Edge {
+            kind: kind.to_string(),
+            target: target.to_string(),
+        })
+    }
+
+    pub fn format(&self) -> String {
+        format!("{}:{}", self.kind, self.target)
+    }
+}
+
+/// Parse and deduplicate a list of typed edge strings, refusing self-edges.
+pub fn parse_edges(raw: &[String], self_id: Option<&str>) -> Result<Vec<Edge>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let edge = Edge::parse(item)?;
+        if self_id.is_some_and(|id| id == edge.target) {
+            return Err(format!(
+                "task \"{}\" cannot have a {} edge to itself",
+                edge.target, edge.kind
+            ));
+        }
+        if !out.contains(&edge) {
+            out.push(edge);
+        }
+    }
+    Ok(out)
+}
+
+/// When `waits_on` begins with `<edge-kind>:` for a known edge kind, parse it
+/// as a typed edge; otherwise return `None` so free-text `waits_on` keeps
+/// working unchanged.
+pub fn parse_typed_waits_on(w: &str) -> Option<Result<Edge, String>> {
+    let (prefix, _) = w.split_once(':')?;
+    if EDGE_KINDS.contains(&prefix) {
+        Some(Edge::parse(w))
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Task {
     pub id: String,
@@ -62,8 +142,10 @@ pub struct Task {
     /// An agent, or `children`.
     pub closed_by: Option<String>,
     pub outcome: Option<String>,
-    /// What this task waits on: a task id or a line of text. Added in 1.5.0.
+    /// What this task waits on: a task id, typed edge, or a line of text. Added in 1.5.0.
     pub waits_on: Option<String>,
+    /// Cycle-checked typed edges (`blocks`, `validates`, `discovered-from`, `root-cause`, `supersedes`). Added in 1.10.0.
+    pub edges: Vec<Edge>,
     pub evidence: Vec<String>,
     /// Frontmatter lines whose key this version does not know. Kept verbatim.
     pub extra: Vec<note::Extra>,
@@ -107,6 +189,7 @@ const KEYS: &[&str] = &[
     "closed_by",
     "outcome",
     "waits_on",
+    "edges",
     "evidence",
 ];
 
@@ -140,6 +223,10 @@ impl Task {
         }
         if let Some(w) = &self.waits_on {
             fm.push(("waits_on", format!("waits_on: {w}\n")));
+        }
+        if !self.edges.is_empty() {
+            let formatted: Vec<String> = self.edges.iter().map(Edge::format).collect();
+            fm.push(("edges", format!("edges: [{}]\n", formatted.join(", "))));
         }
         if !self.evidence.is_empty() {
             fm.push((
@@ -265,7 +352,29 @@ impl Task {
         let waits_on = get("waits_on").filter(|v| !v.is_empty());
         if let Some(w) = &waits_on {
             note::validate_outcome(w).map_err(|e| e.replacen("outcome", "waits_on", 1))?;
+            if let Some(res) = parse_typed_waits_on(w) {
+                let edge = res?;
+                if edge.target == id {
+                    return Err(format!(
+                        "task \"{id}\" cannot have a {} edge to itself",
+                        edge.kind
+                    ));
+                }
+            }
         }
+        let raw_edges = match get("edges") {
+            None => Vec::new(),
+            Some(v) => v
+                .strip_prefix('[')
+                .and_then(|r| r.strip_suffix(']'))
+                .ok_or("edges must be written as [kind:task-id, ...]")?
+                .split(',')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(String::from)
+                .collect(),
+        };
+        let edges = parse_edges(&raw_edges, Some(id))?;
         let outcome = get("outcome").filter(|v| !v.is_empty());
         if let Some(o) = &outcome {
             note::validate_outcome(o)?;
@@ -301,6 +410,7 @@ impl Task {
             closed_by,
             outcome,
             waits_on,
+            edges,
             evidence,
             extra,
         })
@@ -361,7 +471,101 @@ impl Board {
             })
             .collect();
         b.warnings.extend(notes);
+        b.check_edge_cycles()?;
         Ok(b)
+    }
+
+    /// Reject any cycle in typed board edges or task-id `waits_on` links.
+    /// Edges are oriented in prerequisite -> dependent order:
+    /// - `a` has `blocks:b` or `root-cause:b` => `a -> b`
+    /// - `a` has `validates:b`, `discovered-from:b`, `supersedes:b`, or
+    ///   plain `waits_on: b` => `b -> a`
+    ///
+    /// That catches every genuine same-kind or deadlock cycle while allowing
+    /// natural pairs like `impl` (`blocks:test`) + `test` (`validates:impl`).
+    pub fn check_edge_cycles(&self) -> Result<(), String> {
+        use std::collections::BTreeMap;
+        let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut ids: Vec<&str> = self.tasks.keys().map(String::as_str).collect();
+        ids.sort();
+        for &id in &ids {
+            adj.entry(id).or_default();
+        }
+        for &id in &ids {
+            let t = &self.tasks[id];
+            for e in &t.edges {
+                if e.target == id {
+                    return Err(format!("cycle in board edges: {id} -> {id} ({})", e.kind));
+                }
+                if !self.tasks.contains_key(&e.target) {
+                    continue;
+                }
+                let target = self.tasks[&e.target].id.as_str();
+                match e.kind.as_str() {
+                    "blocks" | "root-cause" => adj.entry(id).or_default().push(target),
+                    _ => adj.entry(target).or_default().push(id),
+                }
+            }
+            if let Some(w) = &t.waits_on {
+                if let Some(Ok(e)) = parse_typed_waits_on(w) {
+                    if e.target == id {
+                        return Err(format!("cycle in board edges: {id} -> {id} ({})", e.kind));
+                    }
+                    if let Some(target_task) = self.tasks.get(&e.target) {
+                        let target = target_task.id.as_str();
+                        match e.kind.as_str() {
+                            "blocks" | "root-cause" => adj.entry(id).or_default().push(target),
+                            _ => adj.entry(target).or_default().push(id),
+                        }
+                    }
+                } else if let Some(target_task) = self.tasks.get(w) {
+                    let target = target_task.id.as_str();
+                    if target == id {
+                        return Err(format!("cycle in board edges: {id} -> {id} (waits_on)"));
+                    }
+                    adj.entry(target).or_default().push(id);
+                }
+            }
+        }
+        for list in adj.values_mut() {
+            list.sort();
+            list.dedup();
+        }
+        // 3-color DFS: 0 = unvisited, 1 = visiting (on stack), 2 = done.
+        let mut color: HashMap<&str, u8> = HashMap::with_capacity(ids.len());
+        let mut stack: Vec<&str> = Vec::new();
+        fn dfs<'a>(
+            u: &'a str,
+            adj: &BTreeMap<&'a str, Vec<&'a str>>,
+            color: &mut HashMap<&'a str, u8>,
+            stack: &mut Vec<&'a str>,
+        ) -> Result<(), String> {
+            color.insert(u, 1);
+            stack.push(u);
+            if let Some(neighbors) = adj.get(u) {
+                for &v in neighbors {
+                    match color.get(v).copied().unwrap_or(0) {
+                        1 => {
+                            let start = stack.iter().position(|&x| x == v).unwrap_or(0);
+                            let mut cycle: Vec<&str> = stack[start..].to_vec();
+                            cycle.push(v);
+                            return Err(format!("cycle in board edges: {}", cycle.join(" -> ")));
+                        }
+                        0 => dfs(v, adj, color, stack)?,
+                        _ => {}
+                    }
+                }
+            }
+            stack.pop();
+            color.insert(u, 2);
+            Ok(())
+        }
+        for &id in &ids {
+            if color.get(id).copied().unwrap_or(0) == 0 {
+                dfs(id, &adj, &mut color, &mut stack)?;
+            }
+        }
+        Ok(())
     }
 
     /// Rebuild the child index, siblings in creation order.
@@ -772,6 +976,10 @@ pub fn task_line(t: &Task, caller: &str) -> String {
     if let Some(w) = &t.waits_on {
         line.push_str(&format!(" (waits on {w})"));
     }
+    if !t.edges.is_empty() {
+        let formatted: Vec<String> = t.edges.iter().map(Edge::format).collect();
+        line.push_str(&format!(" [{}]", formatted.join(", ")));
+    }
     if let Some(o) = &t.outcome {
         line.push_str(&format!(" -> {o}"));
     }
@@ -845,6 +1053,7 @@ mod tests {
             closed_by: closed.then(|| "main".to_string()),
             outcome: None,
             waits_on: None,
+            edges: Vec::new(),
             evidence: vec!["adsertio:c-1".into()],
             extra: Vec::new(),
         }

@@ -26,6 +26,10 @@ pub enum Locked<'a> {
     Board,
     /// The meter readings file.
     Readings,
+    /// The opt-in ablation outcomes ledger.
+    Outcomes,
+    /// Durable Git-tracked docs promotions (`docs/decisions/`, `docs/invariants.md`).
+    Docs,
 }
 
 /// How long a writer waits for a lock before it gives up.
@@ -184,18 +188,44 @@ impl Store {
     /// is no stale lock to clear. Lock files are created on first use and
     /// never deleted.
     pub fn lock(&self, what: Locked) -> Result<crate::oslock::FileLock, String> {
-        let name = match what {
-            Locked::Notes(agent) => self.lock_name(agent, "notes")?,
-            Locked::Ledger(agent) => self.lock_name(agent, "ledger")?,
-            Locked::Seq(agent) => self.lock_name(agent, "seq")?,
-            Locked::Board => "board.lock".to_string(),
-            Locked::Readings => "readings.lock".to_string(),
-        };
+        let name = self.lock_file_name(what)?;
         // Refuse a symlinked locks folder before creating anything in it.
         let dir = fsx::join_child(&self.dir, &["locks"])?;
         fsx::make_private_dir(&dir)?;
         let path = fsx::join_child(&self.dir, &["locks", &name])?;
         crate::oslock::FileLock::acquire(&path, LOCK_WAIT, "libellus")
+    }
+
+    /// Take the lock for `what`, or return `Ok(None)` when the store or lock
+    /// file is read-only (`PermissionDenied` / `ReadOnlyFilesystem`), enabling
+    /// lockless read-only inspection in Ring-1 sandboxes.
+    pub fn lock_or_readonly(
+        &self,
+        what: Locked,
+    ) -> Result<Option<crate::oslock::FileLock>, String> {
+        let name = self.lock_file_name(what)?;
+        let dir = fsx::join_child(&self.dir, &["locks"])?;
+        if !fsx::path_exists_nofollow(&dir) {
+            match fs::create_dir_all(&dir) {
+                Ok(()) => fsx::make_private_dir(&dir)?,
+                Err(e) if crate::oslock::is_readonly_error(&e) => return Ok(None),
+                Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
+            }
+        }
+        let path = fsx::join_child(&self.dir, &["locks", &name])?;
+        crate::oslock::FileLock::acquire_or_readonly(&path, LOCK_WAIT, "libellus")
+    }
+
+    fn lock_file_name(&self, what: Locked) -> Result<String, String> {
+        match what {
+            Locked::Notes(agent) => self.lock_name(agent, "notes"),
+            Locked::Ledger(agent) => self.lock_name(agent, "ledger"),
+            Locked::Seq(agent) => self.lock_name(agent, "seq"),
+            Locked::Board => Ok("board.lock".to_string()),
+            Locked::Readings => Ok("readings.lock".to_string()),
+            Locked::Outcomes => Ok("outcomes.lock".to_string()),
+            Locked::Docs => Ok("docs.lock".to_string()),
+        }
     }
 
     /// `.libellus/locks/`, where every lock file lives.

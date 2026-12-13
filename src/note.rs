@@ -32,6 +32,16 @@ const KEYS: &[&str] = &[
     "promoted",
     "lane",
     "renewed",
+    "attempt",
+    "failure_class",
+    "next_role",
+    "brief_attribution_checked",
+    "failing_command",
+    "error_signature",
+    "causal_fact",
+    "forbidden_dead_end",
+    "guardrail",
+    "target_scope",
     "stamp",
 ];
 /// Largest note file we will read. A short note is far smaller than this.
@@ -65,6 +75,8 @@ pub struct Note {
     /// When an open question was last kept (asked again). Its age for the
     /// brief's "answer, drop or keep" starts here. Added in 1.9.0.
     pub renewed: Option<String>,
+    /// Validated FailureCapsule frontmatter on `kind: dead-end` notes. Added in 1.10.0.
+    pub capsule: Option<crate::capsule::FailureCapsule>,
     pub body: String,
     /// The stored `stamp` (`sha256-c1:...`). Absent on notes written before
     /// 1.6.0 until their next write.
@@ -360,6 +372,9 @@ impl Note {
         if let Some(r) = &self.renewed {
             fm.push(("renewed", format!("renewed: {r}\n")));
         }
+        if let Some(c) = &self.capsule {
+            fm.extend(c.frontmatter_lines());
+        }
         let mut s = String::from("---\n");
         s.push_str(&weave(&fm, &self.extra));
         s.push_str("---\n");
@@ -498,6 +513,7 @@ impl Note {
                 return Err(format!("renewed \"{r}\" is not YYYY-MM-DDTHH:MM:SSZ"));
             }
         }
+        let capsule = crate::capsule::FailureCapsule::parse_from_frontmatter(&kind, get, list)?;
         let (stamp, drifted) = match (get("stamp"), stamp_line) {
             (Some(v), Some((from, to))) => {
                 let stored = parse_stamp(&v)?;
@@ -523,6 +539,7 @@ impl Note {
             superseded,
             lane,
             renewed,
+            capsule,
             body,
             stamp,
             drifted,
@@ -802,6 +819,7 @@ mod tests {
             superseded: false,
             lane: None,
             renewed: None,
+            capsule: None,
             body: "Line one.\n\n---\nstill body".into(),
             stamp: None,
             drifted: false,
