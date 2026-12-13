@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.10.0 (2026-12-14)
+
+Section 2 evolution: opt-in ablation quality telemetry (`IDEA-16`), durable
+Git-tracked docs promotion (`IDEA-15`), validated `FailureCapsule` frontmatter
+on `dead-end` notes, cycle-checked typed board edges, owner-matched claim
+leases, Ring-1 read-only sandbox fallback, and Antigravity (AGY) hook support.
+Tests are in `tests/section2.rs`.
+
+- **Opt-in ablation and quality telemetry (`2.10.1`, `IDEA-16`).**
+  `libellus outcome` (CLI flags or `--stdin`) appends task outcomes to
+  `.libellus/outcomes.jsonl` under `Locked::Outcomes` (`16 MiB` file cap,
+  `64 KiB` line cap). `libellus ablation [--risk_tier R0|R1|R2] [--json]`
+  and MCP `libellus_ledger` with `ablation: true` compute all five KPIs
+  (`gen1_pass_rate`, `gen2_pass_rate`, `mechanical_capture_ratio`,
+  `critic_precision` with `< 0.80` alert, and `prefill_to_decode_ratio` by
+  risk tier cross-referencing spend ledgers when omitted) plus a 30-task
+  zero-catch pruning report. Strictly opt-in: read calls never create
+  `.libellus/` or `outcomes.jsonl` (`#153`).
+- **Durable Git-tracked docs promotion (`2.10.2`, `IDEA-15`).**
+  `libellus promote --target docs` / `libellus_promote` (`target: "docs"`,
+  omitting `scope`) exports ratified `decision` notes to
+  `docs/decisions/<slug>.md` and `dead-end` invariants to
+  `docs/invariants.md`, idempotently under `Locked::Docs` and `Locked::Notes`.
+- **Validated `FailureCapsule` on `kind: dead-end` (`Contract 4`, `PA-04`).**
+  Optional structured capsule (`--capsule` / `--capsule-file` / MCP
+  `capsule`) enforces required routing/attribution fields (`attempt`,
+  `failure_class`, `next_role`, `brief_attribution_checked: true`),
+  optional diagnostic field caps, and a hard 12-line serialised cap. Legacy
+  `dead-end` notes remain valid unchanged.
+- **Typed board edges (`#158`) and claim leases (`#159`).** Board tasks
+  accept `edges` (`blocks`, `validates`, `discovered-from`, `root-cause`,
+  `supersedes` as `<kind>:<task-id>`, also recognised in `waits_on`) with
+  self-edge refusal and cycle detection. `plan` `set` ops accept
+  `if_assignee` for owner-matched compare-and-swap claim leases.
+- **Ring-1 read-only sandbox fallback.** `FileLock::acquire_or_readonly`
+  falls back cleanly to lockless `ledger::load_report` when opening or
+  locking fails with `PermissionDenied` or `ReadOnlyFilesystem`, while still
+  rejecting symlinks and active lock contention.
+- **Antigravity (AGY) hooks.** `libellus hook --agent NAME --host agy` and
+  `libellus hook-run session-start --agent NAME --host agy` emit
+  `.agents/hooks.json` setup and `{"injectSteps": [...]}` output.
+
 ## 1.9.0 (2026-12-11)
 
 From the field report of 2026-12-11 (a two-day wave of 189 agent runs): the
