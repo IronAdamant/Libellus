@@ -296,6 +296,9 @@ pub fn hook_output(argv: &[String], stdin: &str) -> Result<String, String> {
                 .get("host")
                 .and_then(Value::as_str)
                 .unwrap_or("claude");
+            if host != "claude" && host != "agy" {
+                return Err(format!("unknown host \"{host}\" (use claude or agy)"));
+            }
             let agy = host == "agy" || apply_agy_cwd(stdin);
             if host == "agy" {
                 apply_agy_cwd(stdin);
@@ -343,11 +346,19 @@ pub fn hook_output(argv: &[String], stdin: &str) -> Result<String, String> {
     }
 }
 
+fn wants_agy_stdin(argv: &[String]) -> bool {
+    argv.iter().any(|a| a == "--host=agy")
+        || argv.windows(2).any(|w| w[0] == "--host" && w[1] == "agy")
+        || argv
+            .windows(3)
+            .any(|w| w[0] == "--host" && w[1] == "--" && w[2] == "agy")
+}
+
 /// `libellus hook-run ...`. Always exits 0.
 pub fn run(argv: &[String]) -> i32 {
     let mut input = String::new();
-    let wants_stdin = argv.first().is_some_and(|e| e == "subagent-start")
-        || argv.iter().any(|a| a == "agy" || a == "--host=agy");
+    let wants_stdin =
+        argv.first().is_some_and(|e| e == "subagent-start") || wants_agy_stdin(argv);
     if wants_stdin {
         let mut limited = std::io::stdin().lock().take(1_048_576);
         if let Err(e) = limited.read_to_string(&mut input) {
@@ -385,10 +396,20 @@ mod tests {
         let cursor = from_argv(&args(&["--agent", "main", "--host", "cursor"])).unwrap();
         assert!(cursor.contains("libellus brief --agent main --host cursor"));
         assert!(cursor.contains("preCompact cannot put text back"));
+        let agy = from_argv(&args(&["--agent", "main", "--host", "agy"])).unwrap();
+        assert!(agy.contains(".agents/hooks.json"), "{agy}");
+        assert!(
+            agy.contains("libellus hook-run session-start --agent main --host agy"),
+            "{agy}"
+        );
         assert!(from_argv(&args(&["--agent", "Main"])).is_err());
         assert!(from_argv(&args(&["--agent", "main", "--host", "nope"])).is_err());
         assert!(from_argv(&args(&["--colour", "red"])).is_err());
         assert!(from_argv(&args(&["--agent"])).is_err());
+        assert!(hook_output(&args(&["session-start", "--agent", "main", "--host", "nope"]), "").is_err());
+        assert!(!wants_agy_stdin(&args(&["session-start", "--agent", "agy"])));
+        assert!(wants_agy_stdin(&args(&["session-start", "--agent", "main", "--host", "agy"])));
+        assert!(wants_agy_stdin(&args(&["session-start", "--agent", "main", "--host=agy"])));
     }
 
     #[test]
