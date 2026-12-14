@@ -1217,7 +1217,10 @@ fn the_agy_hook_is_valid_json_and_injects_the_brief() {
         .and_then(Value::as_array)
         .expect("libellus.SessionStart flat array");
     assert_eq!(start.len(), 1);
-    assert_eq!(start[0].get("type").and_then(Value::as_str), Some("command"));
+    assert_eq!(
+        start[0].get("type").and_then(Value::as_str),
+        Some("command")
+    );
     assert_eq!(
         start[0].get("command").and_then(Value::as_str),
         Some("libellus hook-run session-start --agent main --host agy")
@@ -1245,7 +1248,14 @@ fn the_agy_hook_is_valid_json_and_injects_the_brief() {
     ] {
         let out = hook_run(
             &elsewhere,
-            &["hook-run", "session-start", "--agent", "main", "--host", "agy"],
+            &[
+                "hook-run",
+                "session-start",
+                "--agent",
+                "main",
+                "--host",
+                "agy",
+            ],
             &stdin,
         );
         assert_eq!(out.status.code(), Some(0));
@@ -1270,7 +1280,14 @@ fn the_agy_hook_is_valid_json_and_injects_the_brief() {
     .to_json();
     let out = hook_run(
         &elsewhere,
-        &["hook-run", "session-start", "--agent", "main", "--host", "agy"],
+        &[
+            "hook-run",
+            "session-start",
+            "--agent",
+            "main",
+            "--host",
+            "agy",
+        ],
         &nostore_stdin,
     );
     assert_eq!(out.status.code(), Some(0));

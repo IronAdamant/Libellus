@@ -357,8 +357,7 @@ fn wants_agy_stdin(argv: &[String]) -> bool {
 /// `libellus hook-run ...`. Always exits 0.
 pub fn run(argv: &[String]) -> i32 {
     let mut input = String::new();
-    let wants_stdin =
-        argv.first().is_some_and(|e| e == "subagent-start") || wants_agy_stdin(argv);
+    let wants_stdin = argv.first().is_some_and(|e| e == "subagent-start") || wants_agy_stdin(argv);
     if wants_stdin {
         let mut limited = std::io::stdin().lock().take(1_048_576);
         if let Err(e) = limited.read_to_string(&mut input) {
@@ -406,10 +405,29 @@ mod tests {
         assert!(from_argv(&args(&["--agent", "main", "--host", "nope"])).is_err());
         assert!(from_argv(&args(&["--colour", "red"])).is_err());
         assert!(from_argv(&args(&["--agent"])).is_err());
-        assert!(hook_output(&args(&["session-start", "--agent", "main", "--host", "nope"]), "").is_err());
-        assert!(!wants_agy_stdin(&args(&["session-start", "--agent", "agy"])));
-        assert!(wants_agy_stdin(&args(&["session-start", "--agent", "main", "--host", "agy"])));
-        assert!(wants_agy_stdin(&args(&["session-start", "--agent", "main", "--host=agy"])));
+        assert!(hook_output(
+            &args(&["session-start", "--agent", "main", "--host", "nope"]),
+            ""
+        )
+        .is_err());
+        assert!(!wants_agy_stdin(&args(&[
+            "session-start",
+            "--agent",
+            "agy"
+        ])));
+        assert!(wants_agy_stdin(&args(&[
+            "session-start",
+            "--agent",
+            "main",
+            "--host",
+            "agy"
+        ])));
+        assert!(wants_agy_stdin(&args(&[
+            "session-start",
+            "--agent",
+            "main",
+            "--host=agy"
+        ])));
     }
 
     #[test]
