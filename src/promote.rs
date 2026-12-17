@@ -180,37 +180,64 @@ fn doc_slug(id: &str) -> String {
     }
 }
 
+/// Track CommonMark fenced code block state across one line.
+fn step_fence(fence: &mut Option<(u8, usize)>, line: &str) -> bool {
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    let rest = &line[indent..];
+    if let Some((ch, len)) = *fence {
+        if indent <= 3 {
+            let count = rest.bytes().take_while(|&b| b == ch).count();
+            if count >= len && rest[count..].bytes().all(|b| b == b' ' || b == b'\t') {
+                *fence = None;
+            }
+        }
+        return true;
+    }
+    if indent <= 3 {
+        let first = rest.as_bytes().first().copied();
+        if matches!(first, Some(b'`' | b'~')) {
+            let ch = first.unwrap();
+            let count = rest.bytes().take_while(|&b| b == ch).count();
+            let info = &rest[count..];
+            if count >= 3 && (ch == b'~' || !info.contains('`')) {
+                *fence = Some((ch, count));
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// If `text` ends inside an unclosed fenced code block, append a matching
+/// closing fence so subsequent sections stay outside the fence.
+fn close_open_fence(text: &mut String) {
+    let mut fence = None;
+    for raw in text.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        step_fence(&mut fence, line);
+    }
+    if let Some((ch, len)) = fence {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        for _ in 0..len {
+            text.push(ch as char);
+        }
+        text.push('\n');
+    }
+}
+
 /// True when `marker` appears as a standalone line outside CommonMark fenced
 /// code blocks (<=3 leading spaces, 3+ `` ` `` or `~`; backtick info strings
 /// cannot contain `` ` ``, so inline spans like `` ```code``` `` never open a
 /// fence). Matching with plain `str::contains` is fooled when another promoted
 /// note quotes the marker inside a code block or paragraph.
 fn has_source_marker(text: &str, marker: &str) -> bool {
-    let mut fence: Option<(u8, usize)> = None;
+    let mut fence = None;
     for raw in text.lines() {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
-        let indent = line.bytes().take_while(|&b| b == b' ').count();
-        let rest = &line[indent..];
-        if let Some((ch, len)) = fence {
-            if indent <= 3 {
-                let count = rest.bytes().take_while(|&b| b == ch).count();
-                if count >= len && rest[count..].bytes().all(|b| b == b' ' || b == b'\t') {
-                    fence = None;
-                }
-            }
+        if step_fence(&mut fence, line) {
             continue;
-        }
-        if indent <= 3 {
-            let first = rest.as_bytes().first().copied();
-            if matches!(first, Some(b'`' | b'~')) {
-                let ch = first.unwrap();
-                let count = rest.bytes().take_while(|&b| b == ch).count();
-                let info = &rest[count..];
-                if count >= 3 && (ch == b'~' || !info.contains('`')) {
-                    fence = Some((ch, count));
-                    continue;
-                }
-            }
         }
         if line == marker {
             return true;
@@ -381,6 +408,7 @@ fn export_invariant_doc(
         "# Project Invariants\n\nRatified dead-end invariants and guardrails promoted from Libellus.\n"
             .to_string()
     });
+    close_open_fence(&mut full);
     if !full.ends_with('\n') {
         full.push('\n');
     }
@@ -508,6 +536,7 @@ fn render_invariant_section(
         s.push('\n');
         s.push_str(note.body.trim_end_matches('\n'));
         s.push('\n');
+        close_open_fence(&mut s);
     }
     s
 }

@@ -156,6 +156,9 @@ pub struct Task {
     /// or that point at the task itself. Kept verbatim and written back,
     /// named in the board's warnings, and gone when `edges` is set.
     pub bad_edges: Vec<String>,
+    /// Unbracketed `edges:` line read from disk (kept verbatim on rewrite so an
+    /// unrelated `set` never promotes it into a live bracketed edge).
+    pub raw_edges_line: Option<String>,
     pub evidence: Vec<String>,
     /// When a `doing` task with no change for `LIBELLUS_STALL_DAYS` was moved
     /// to `blocked`. Cleared by any later status change. Added in 1.11.0.
@@ -242,7 +245,9 @@ impl Task {
         if let Some(w) = &self.waits_on {
             fm.push(("waits_on", format!("waits_on: {w}\n")));
         }
-        if !self.edges.is_empty() || !self.bad_edges.is_empty() {
+        if let Some(raw) = &self.raw_edges_line {
+            fm.push(("edges", format!("edges: {raw}\n")));
+        } else if !self.edges.is_empty() || !self.bad_edges.is_empty() {
             let mut formatted: Vec<String> = self.edges.iter().map(Edge::format).collect();
             formatted.extend(self.bad_edges.iter().cloned());
             fm.push(("edges", format!("edges: [{}]\n", formatted.join(", "))));
@@ -382,6 +387,7 @@ impl Task {
         // parse is kept and reported, never a reason the whole board cannot load.
         let mut edges = Vec::new();
         let mut bad_edges = Vec::new();
+        let mut raw_edges_line = None;
         if let Some(v) = get("edges") {
             match v.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
                 Some(inner) => {
@@ -405,6 +411,7 @@ impl Task {
                     let trimmed = v.trim();
                     if !trimmed.is_empty() {
                         bad_edges.push(trimmed.to_string());
+                        raw_edges_line = Some(trimmed.to_string());
                     }
                 }
             }
@@ -454,6 +461,7 @@ impl Task {
             waits_on,
             edges,
             bad_edges,
+            raw_edges_line,
             evidence,
             stalled,
             archived,
@@ -1297,6 +1305,7 @@ mod tests {
             waits_on: None,
             edges: Vec::new(),
             bad_edges: Vec::new(),
+            raw_edges_line: None,
             evidence: vec!["adsertio:c-1".into()],
             stalled: None,
             archived: None,

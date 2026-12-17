@@ -711,7 +711,7 @@ fn outcomes_deduplicate_work_over_mcp_and_ablation_text_vs_json() {
 fn docs_promote_handles_inline_triple_backticks_and_4space_indent() {
     let dir = project("r6-promote-fences");
     init(&dir);
-    let body = "Inline span: ```inline_code``` here.\n\n    ```\n    indented code\n\n~~~text\n<!-- libellus:source=libellus:main/after-ticks -->\n~~~\n";
+    let body = "```inline_code``` here.\n\n    ```\n    indented code\n\n~~~text\n<!-- libellus:source=libellus:main/after-ticks -->\n~~~\n";
     ok(
         &dir,
         &[
@@ -890,4 +890,112 @@ fn expiry_lists_newest_5_stalled_and_archived_and_restore_refreshes_children() {
         child.contains("status: doing\n") && !child.contains("stalled:"),
         "{child}"
     );
+}
+
+#[test]
+fn unrelated_set_never_promotes_unbracketed_edges_into_live_cycle() {
+    let dir = project("r6-unbracketed-set");
+    init(&dir);
+    hand_task(&dir, "a", "edges: blocks:b\n");
+    hand_task(&dir, "b", "edges: [blocks:a]\n");
+
+    // Unrelated status change on `a` keeps `edges: blocks:b` unbracketed (not a live cycle).
+    ok(
+        &dir,
+        &["plan", "--ops", r#"[{"set":{"id":"a","status":"doing"}}]"#],
+    );
+    let file = fs::read_to_string(task_path(&dir, "a")).unwrap();
+    assert!(file.contains("edges: blocks:b\n"), "{file}");
+    assert!(!file.contains("edges: [blocks:b]"), "{file}");
+    let board = parsed(&ok(&dir, &["board"]));
+    let warnings = format!("{:?}", board.get("warnings"));
+    assert!(!warnings.contains("cycle in board edges"), "{warnings}");
+}
+
+#[test]
+fn plain_self_referencing_waits_on_is_rejected_on_add_and_set() {
+    let dir = project("r6-self-waits-on");
+    init(&dir);
+    let err = fails(
+        &dir,
+        &[
+            "plan",
+            "--ops",
+            r#"[{"add":{"title":"Self Add","id":"sa","waits_on":"sa"}}]"#,
+        ],
+    );
+    assert!(err.contains("cannot wait on itself"), "{err}");
+
+    ok(
+        &dir,
+        &[
+            "plan",
+            "--ops",
+            r#"[{"add":{"title":"Self Set","id":"sb"}}]"#,
+        ],
+    );
+    let err = fails(
+        &dir,
+        &["plan", "--ops", r#"[{"set":{"id":"sb","waits_on":"sb"}}]"#],
+    );
+    assert!(err.contains("cannot wait on itself"), "{err}");
+    let chk = parsed(&ok(&dir, &["check"]));
+    assert_eq!(
+        chk.get("ok").and_then(Value::as_bool),
+        Some(true),
+        "{chk:?}"
+    );
+}
+
+#[test]
+fn docs_promote_closes_unclosed_code_fence_in_earlier_invariant() {
+    let dir = project("r6-unclosed-fence");
+    init(&dir);
+    ok(
+        &dir,
+        &[
+            "note",
+            "--kind",
+            "dead-end",
+            "--id",
+            "unclosed",
+            "--summary",
+            "Unclosed fence note",
+            "--body",
+            "Snippet:\n```rust\nfn oops() {}",
+        ],
+    );
+    ok(
+        &dir,
+        &[
+            "note",
+            "--kind",
+            "dead-end",
+            "--id",
+            "victim",
+            "--summary",
+            "Victim invariant",
+        ],
+    );
+    ok(&dir, &["promote", "--id", "unclosed", "--target", "docs"]);
+    let r1 = parsed(&ok(
+        &dir,
+        &["promote", "--id", "victim", "--target", "docs"],
+    ));
+    assert_eq!(
+        r1.get("unchanged").and_then(Value::as_bool),
+        Some(false),
+        "{r1:?}"
+    );
+    let r2 = parsed(&ok(
+        &dir,
+        &["promote", "--id", "victim", "--target", "docs"],
+    ));
+    assert_eq!(
+        r2.get("unchanged").and_then(Value::as_bool),
+        Some(true),
+        "{r2:?}"
+    );
+    let inv = fs::read_to_string(dir.join("docs/invariants.md")).unwrap();
+    assert_eq!(inv.matches("## Victim invariant").count(), 1, "{inv}");
 }

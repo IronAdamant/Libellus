@@ -211,6 +211,9 @@ impl Engine {
             ));
         }
         if let Some(w) = a.waits_on.filter(|w| !w.is_empty()) {
+            if w == id {
+                return Err(format!("task \"{id}\" cannot wait on itself"));
+            }
             if let Some(edge) = board::parse_typed_waits_on(w) {
                 if edge.target == id {
                     return Err(format!(
@@ -237,6 +240,7 @@ impl Engine {
             waits_on: a.waits_on.filter(|w| !w.is_empty()).map(String::from),
             edges,
             bad_edges: Vec::new(),
+            raw_edges_line: None,
             evidence: Vec::new(),
             stalled: None,
             archived: None,
@@ -293,6 +297,9 @@ impl Engine {
         if let Some(w) = s.waits_on {
             if !w.is_empty() {
                 note::validate_outcome(w).map_err(|e| e.replacen("outcome", "waits_on", 1))?;
+                if w == id {
+                    return Err(format!("task \"{id}\" cannot wait on itself"));
+                }
                 if let Some(edge) = board::parse_typed_waits_on(w) {
                     if edge.target == id {
                         return Err(format!(
@@ -345,6 +352,7 @@ impl Engine {
             if let Some(edges) = parsed_edges {
                 t.edges = edges;
                 t.bad_edges.clear();
+                t.raw_edges_line = None;
             }
             if s.status.is_some() {
                 // Stalled by expiry: any status given answers "still doing?".
