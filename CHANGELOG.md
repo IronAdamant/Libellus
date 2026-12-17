@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.11.0 (2026-12-18)
 
 - **Embedded Velum core subset.** Replaced `src/sigillum_core.rs` with the
   verbatim Velum `crypto.rs` + `stamp.rs` subset under `src/velum/` (verified
