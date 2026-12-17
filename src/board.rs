@@ -543,12 +543,11 @@ impl Board {
     pub fn edge_pairs(&self) -> std::collections::BTreeSet<(String, String)> {
         let mut out = std::collections::BTreeSet::new();
         for (id, t) in &self.tasks {
-            let typed = t.edges.iter().cloned().chain(
-                t.waits_on
-                    .as_deref()
-                    .and_then(parse_typed_waits_on)
-                    .into_iter(),
-            );
+            let typed = t
+                .edges
+                .iter()
+                .cloned()
+                .chain(t.waits_on.as_deref().and_then(parse_typed_waits_on));
             for e in typed {
                 if e.target == *id || !orders_work(&e.kind) || !self.tasks.contains_key(&e.target) {
                     continue;

@@ -979,7 +979,8 @@ pub fn run_outcome_cli(argv: &[String]) -> Result<Value, (i32, String)> {
     };
     outcome.validate().map_err(|e| (1, e))?;
     let (store, created) = Store::open_or_create().map_err(|e| (1, e))?;
-    let (recorded, skipped) = append_batch(&store, &[outcome.clone()]).map_err(|e| (1, e))?;
+    let (recorded, skipped) =
+        append_batch(&store, std::slice::from_ref(&outcome)).map_err(|e| (1, e))?;
     let mut pairs = vec![
         ("recorded", Value::uint(recorded)),
         ("task_id", Value::str(&outcome.task_id)),
