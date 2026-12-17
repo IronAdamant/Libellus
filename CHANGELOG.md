@@ -1,5 +1,59 @@
 # Changelog
 
+## Unreleased
+
+- **Expiry by default.** Addressed a field report where unanswered questions
+  and idle board items grew without bound because pruning went unused under
+  load. `libellus_brief` now sweeps on run (and is no longer marked read-only):
+  - Open questions not answered or kept for `LIBELLUS_EXPIRE_DAYS` (default 7,
+    `0` = never) close as `resolved` with `expired` set and outcome
+    `"Expired, unanswered"`. They are announced once per sweep (at most 5
+    newest plus total count and reopen/list calls, never flooding the brief).
+    `libellus_resolve keep` reopens expired questions; `libellus_ls` accepts
+    `expired: true`.
+  - `doing` tasks unchanged for `LIBELLUS_STALL_DAYS` (default 7, `0` = never)
+    are shown as `stale: still doing?` after `LIBELLUS_DOING_DAYS` and then
+    move to `blocked` with `stalled` set (never deleted; cleared by any status
+    change).
+  - Open projects unchanged for `LIBELLUS_ARCHIVE_DAYS` (default 7, `0` = never)
+    move to `board/archive/` with `archived` set and a one-line announcement.
+    `libellus_plan restore="<folder>"` (CLI `--restore`) brings an archived
+    project back in one call.
+- **Board never locks itself on load.** Cycles, dangling edges, and malformed
+  edges already on disk are reported in `warnings` while the board still loads
+  and accepts ops (including the op that clears them); only new cycles are
+  refused. `discovered-from` is no longer treated as a dependency. Existing
+  edges into archived projects no longer fail later `set` ops. Free-text
+  `waits_on` lines from 1.9 and earlier containing a colon (such as
+  `blocks: release until CI is green`) read unchanged.
+- **No empty headings in the brief.** `## Recent decisions` and `## Dead ends`
+  are omitted when there are no items under them.
+- **Restored MCP tool descriptions within budget.** Restored cut guidance
+  (`"One bad op writes nothing"`, `"A task with an open child cannot be done"`,
+  `"" clears`, `"Required without notes"` / `"Required without items"`),
+  described every top-level parameter plus `edges`, `if_assignee`, and all 10
+  `capsule` fields, and removed private labels from errors, help, and docs
+  while keeping `tools/list` under its 9,900-byte budget (9,537 bytes).
+- **Docs promote marker matching.** `libellus promote --target docs` now
+  matches `<!-- libellus:source=... -->` only as a standalone line outside
+  fenced code blocks rather than with substring `contains`, preventing a
+  quoted marker in one note from blocking promotion of another. Documented
+  that promotion targets (`relatum` vs `docs`) are exclusive per note.
+- **Quality outcomes & KPI report fixes.** Outcomes in `outcomes.jsonl` are
+  now keyed by `task_id` (duplicates are skipped on write and counted once on
+  read). Outcomes can be recorded over MCP via `libellus_ledger` with
+  `outcome: {...}`. Unreadable agent ledgers are surfaced in `warnings` instead
+  of silently skipped. `libellus ablation` now prints a compact text summary by
+  default and JSON only with `--json`; an empty JSON report includes
+  `why_empty`.
+- **Docs and create-only fallback honesty.** Brought `SPEC.md`, `README.md`,
+  and `AGENTS.snippet.md` up to the code: removed private labels, removed
+  unused `FailureCapsule::default_next_role` and unreachable line-cap error
+  branch, described `if_assignee` accurately as a compare-and-swap (no expiry),
+  and added unit tests and documentation for `fsx::link_fallback` (atomic
+  `MoveFileExW` on Windows; exclusive `create_new` off Windows, which is not
+  atomic with respect to concurrent readers).
+
 ## 1.10.0 (2026-12-14)
 
 Section 2 evolution: opt-in ablation quality telemetry (`IDEA-16`), durable

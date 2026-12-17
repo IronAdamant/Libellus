@@ -70,7 +70,13 @@ pub fn run(a: &Args) -> Result<Value, String> {
         requested.min(MAX_ITEMS)
     };
     let loaded = note::load_all(&store, agent)?;
-    let notes = loaded.notes;
+    let mut notes = loaded.notes;
+    let now = crate::fsx::now_secs();
+    let settings = Settings::from_env();
+    // Expiry first, so the brief shows the store as it now is and announces
+    // what it closed, once.
+    let mut swept = crate::expire::Swept::default();
+    crate::expire::questions(&store, agent, &mut notes, settings, now, &mut swept);
     let (totals, tasks, entry_count, ledger_error, ledger_warnings) =
         match ledger::load_report(&store, agent) {
             Ok(summed) => {
@@ -106,11 +112,12 @@ pub fn run(a: &Args) -> Result<Value, String> {
     );
     let board_on = enabled.tools.iter().any(|t| t.group == "board");
     let ledger_on = enabled.tools.iter().any(|t| t.group == "ledger");
+    if board_on {
+        crate::expire::board(&store, settings, now, &mut swept);
+    }
     let board = board_on.then(|| {
         crate::board::load(&store).map(|live| (live, crate::board_view::archived_count(&store)))
     });
-    let now = crate::fsx::now_secs();
-    let settings = Settings::from_env();
     let spend_watch = if ledger_on {
         crate::meter::brief_lines(&store, &crate::meter::Settings::from_env(), now)
     } else {
@@ -118,6 +125,7 @@ pub fn run(a: &Args) -> Result<Value, String> {
     };
     let mut warnings = loaded.warnings;
     warnings.extend(ledger_warnings);
+    warnings.extend(swept.errors.iter().cloned());
     let view = View::new(&notes, now, settings);
     let parts = Parts {
         agent,
@@ -130,6 +138,7 @@ pub fn run(a: &Args) -> Result<Value, String> {
         ledger_error: ledger_error.as_deref(),
         spend_watch: &spend_watch,
         warnings: &warnings,
+        swept: &swept,
         now,
         settings,
     };
@@ -241,6 +250,9 @@ pub fn run(a: &Args) -> Result<Value, String> {
             ),
         ));
     }
+    if !swept.is_empty() {
+        pairs.push(("expired".to_string(), expired_json(&swept)));
+    }
     if !spend_watch.is_empty() {
         pairs.push((
             "spend_watch".to_string(),
@@ -287,6 +299,7 @@ struct Parts<'a> {
     ledger_error: Option<&'a str>,
     spend_watch: &'a [String],
     warnings: &'a [String],
+    swept: &'a crate::expire::Swept,
     now: i64,
     settings: Settings,
 }
@@ -434,9 +447,8 @@ impl<'a> View<'a> {
     }
 }
 
-/// When an open question was last asked: kept (`renewed`), else written.
 fn asked(n: &Note) -> &str {
-    n.renewed.as_deref().unwrap_or(&n.created)
+    n.asked()
 }
 
 /// Group open questions (newest first) by likeness: each joins the first
@@ -591,6 +603,10 @@ fn compose(p: &Parts, max: usize, shrunk: bool) -> Composed {
         Some(Err(e)) => text.push_str(&format!("## Board\n- cannot read the board: {e}\n\n")),
         None => {}
     }
+    if !p.swept.is_empty() {
+        text.push_str(&expired_section(p.swept, v.notes, p.settings, p.now));
+        text.push('\n');
+    }
 
     let (groups, open_total) = v.open_page(max);
     let fresh_total = v.fresh_total;
@@ -719,8 +735,12 @@ fn compose(p: &Parts, max: usize, shrunk: bool) -> Composed {
         }
     }
 
+    // A heading with nothing under it is left out: it reads as "there is
+    // something here" and costs a line in every brief.
     let decisions = newest(&v.decisions, max);
-    text.push_str("\n## Recent decisions\n");
+    if !decisions.is_empty() {
+        text.push_str("\n## Recent decisions\n");
+    }
     for note in &decisions {
         text.push_str(&format!(
             "- {}: {} ({})\n",
@@ -758,7 +778,9 @@ fn compose(p: &Parts, max: usize, shrunk: bool) -> Composed {
         }
     }
     let dead_ends = newest(&v.dead_ends, max);
-    text.push_str("\n## Dead ends\n");
+    if !dead_ends.is_empty() {
+        text.push_str("\n## Dead ends\n");
+    }
     for note in &dead_ends {
         let cap = note
             .capsule
@@ -867,6 +889,138 @@ fn compose(p: &Parts, max: usize, shrunk: bool) -> Composed {
         truncated,
         board_value,
     }
+}
+
+/// Most items of each kind the expiry announcement names; the count and
+/// the call that lists the rest cover the others.
+const EXPIRED_SHOWN: usize = 5;
+
+/// The one-time announcement of what expiry closed: a count per kind, the
+/// newest few, and the calls that reopen one and list the rest.
+fn expired_section(
+    sw: &crate::expire::Swept,
+    notes: &[Note],
+    settings: Settings,
+    now: i64,
+) -> String {
+    let mut t = String::from("## Expired (closed just now, never deleted)\n");
+    if !sw.questions.is_empty() {
+        let n = sw.questions.len();
+        let days = settings.expire_days;
+        let what = if n == 1 { "question" } else { "questions" };
+        t.push_str(&format!(
+            "- {n} open {what} not answered or kept for {days}d closed as \"expired, unanswered\"{}:\n",
+            if n > EXPIRED_SHOWN {
+                format!("; the newest {EXPIRED_SHOWN}")
+            } else {
+                String::new()
+            }
+        ));
+        for id in sw.questions.iter().rev().take(EXPIRED_SHOWN) {
+            if let Some(q) = notes.iter().find(|q| q.id == *id) {
+                t.push_str(&format!(
+                    "  - {}: {}{} ({})\n",
+                    q.id,
+                    q.summary,
+                    lane_tag(q),
+                    age::of(&q.created, now)
+                ));
+            }
+        }
+        let first = sw.questions.last().map(String::as_str).unwrap_or_default();
+        t.push_str(&format!(
+            "  Reopen one: libellus_resolve keep=[\"{first}\"]. All expired: libellus_ls kind=question expired=true.\n"
+        ));
+    }
+    if !sw.stalled.is_empty() {
+        let n = sw.stalled.len();
+        let list: Vec<String> = sw
+            .stalled
+            .iter()
+            .take(EXPIRED_SHOWN)
+            .map(|(id, title, owner, at)| format!("{id} @{owner}: {title} ({})", age::of(at, now)))
+            .collect();
+        let more = if n > EXPIRED_SHOWN {
+            format!("; {} more in libellus_board", n - EXPIRED_SHOWN)
+        } else {
+            String::new()
+        };
+        t.push_str(&format!(
+            "- {n} doing {} with no change for {}d moved to blocked, stalled: {}{more}.\n  Still doing? libellus_plan ops=[{{\"set\":{{\"id\":\"{}\",\"status\":\"doing\"}}}}]\n",
+            if n == 1 { "task" } else { "tasks" },
+            settings.stall_days,
+            list.join("; "),
+            sw.stalled[0].0
+        ));
+    }
+    if !sw.archived.is_empty() {
+        let n = sw.archived.len();
+        let list: Vec<String> = sw
+            .archived
+            .iter()
+            .take(EXPIRED_SHOWN)
+            .map(|(id, folder, title, at)| {
+                let folder = if folder == id {
+                    String::new()
+                } else {
+                    format!(", folder {folder}")
+                };
+                format!("{id}: {title} ({}{folder})", age::of(at, now))
+            })
+            .collect();
+        let more = if n > EXPIRED_SHOWN {
+            format!(
+                "; {} more in libellus_board include_archived",
+                n - EXPIRED_SHOWN
+            )
+        } else {
+            String::new()
+        };
+        t.push_str(&format!(
+            "- {n} open {} with no change for {}d archived: {}{more}.\n  Restore: libellus_plan restore={}\n",
+            if n == 1 { "project" } else { "projects" },
+            settings.archive_days,
+            list.join("; "),
+            sw.archived[0].1
+        ));
+    }
+    t
+}
+
+/// The brief reply's `expired` object: every id closed, and the calls.
+fn expired_json(sw: &crate::expire::Swept) -> Value {
+    let ids = |v: Vec<&str>| Value::Array(v.into_iter().map(Value::str).collect());
+    let mut pairs = Vec::new();
+    if !sw.questions.is_empty() {
+        pairs.push((
+            "questions",
+            ids(sw.questions.iter().map(String::as_str).collect()),
+        ));
+        pairs.push(("reopen", Value::str("libellus_resolve keep=[\"<id>\"]")));
+    }
+    if !sw.stalled.is_empty() {
+        pairs.push((
+            "stalled",
+            ids(sw.stalled.iter().map(|s| s.0.as_str()).collect()),
+        ));
+    }
+    if !sw.archived.is_empty() {
+        pairs.push((
+            "archived",
+            Value::Array(
+                sw.archived
+                    .iter()
+                    .map(|(id, folder, _, _)| {
+                        Value::obj(vec![
+                            ("project", Value::str(id)),
+                            ("folder", Value::str(folder)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ));
+    }
+    Value::obj(pairs)
 }
 
 /// Most drifted ids named in the brief's one line.
@@ -1014,6 +1168,7 @@ mod tests {
             superseded: false,
             lane: None,
             renewed: None,
+            expired: None,
             capsule: None,
             body: String::new(),
             stamp: None,
@@ -1036,6 +1191,7 @@ mod tests {
             ledger_error: None,
             spend_watch: &[],
             warnings: &[],
+            swept: &crate::expire::Swept::default(),
             now: now(),
             settings,
         };

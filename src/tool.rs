@@ -14,6 +14,9 @@ pub enum Kind {
     StrList,
     /// One JSON object whose keys are these parameters.
     Object(&'static [Param]),
+    /// A JSON object validated by the tool itself (avoids repeating a large
+    /// nested schema already emitted elsewhere).
+    FreeObject,
     /// An array of up to `max` JSON objects whose keys are these parameters.
     /// This is how a tool takes a batch in one call. One bad item refuses
     /// the call.
@@ -161,7 +164,7 @@ fn param_schema(p: &Param) -> Value {
             Kind::UInt => "integer",
             Kind::Bool => "boolean",
             Kind::StrList | Kind::Objects(..) | Kind::Batch(..) => "array",
-            Kind::Object(_) => "object",
+            Kind::Object(_) | Kind::FreeObject => "object",
         }),
     )];
     match p.kind {
@@ -184,7 +187,7 @@ fn param_schema(p: &Param) -> Value {
             f.push(("items", Value::obj(object_schema(fields))));
             f.push(("maxItems", Value::uint(max as u64)));
         }
-        Kind::Str | Kind::Bool => {}
+        Kind::Str | Kind::Bool | Kind::FreeObject => {}
     }
     if !p.choices.is_empty() {
         f.push((
@@ -369,6 +372,8 @@ fn check_value(p: &Param, v: &Value) -> Result<(), String> {
         }
         (Kind::StrList, _) => bad("an array of strings"),
         (Kind::Object(fields), v) => check_object(fields, v, p.name),
+        (Kind::FreeObject, Value::Object(_)) => Ok(()),
+        (Kind::FreeObject, _) => bad("an object"),
         (Kind::Objects(fields, max), Value::Array(items)) => {
             if items.len() > *max {
                 return Err(format!(

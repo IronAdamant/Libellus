@@ -56,7 +56,28 @@ pub struct Engine {
     on_disk: BTreeSet<String>,
     open_triggers: Vec<String>,
     close_triggers: Vec<String>,
+    /// The work-ordering edges as read: a cycle among them was already
+    /// there and does not stop this call; only a cycle a new edge closes does.
+    loaded_pairs: BTreeSet<(String, String)>,
+    /// Each (task, edge) as read, typed `waits_on` included. Only an edge
+    /// given in this call must name a task on the live board: one read from
+    /// disk may point into a project archived since, and stays as history.
+    loaded_edges: BTreeSet<(String, String)>,
     pub report: Report,
+}
+
+/// Each (task, edge as text) of a board, typed `waits_on` included.
+fn edge_set(board: &Board) -> BTreeSet<(String, String)> {
+    let mut out = BTreeSet::new();
+    for (id, t) in &board.tasks {
+        for e in &t.edges {
+            out.insert((id.clone(), e.format()));
+        }
+        if let Some(e) = t.waits_on.as_deref().and_then(board::parse_typed_waits_on) {
+            out.insert((id.clone(), e.format()));
+        }
+    }
+    out
 }
 
 pub struct Add<'a> {
@@ -86,7 +107,11 @@ pub struct Set<'a> {
 impl Engine {
     pub fn new(board: Board, agent: &str, now: &str, last_seq: u64) -> Engine {
         let on_disk = board.tasks.keys().cloned().collect();
+        let loaded_pairs = board.edge_pairs();
+        let loaded_edges = edge_set(&board);
         Engine {
+            loaded_pairs,
+            loaded_edges,
             board,
             agent: agent.to_string(),
             now: now.to_string(),
@@ -131,9 +156,6 @@ impl Engine {
         board::validate_title(a.title)?;
         if let Some(w) = a.waits_on.filter(|w| !w.is_empty()) {
             note::validate_outcome(w).map_err(|e| e.replacen("outcome", "waits_on", 1))?;
-            if let Some(res) = board::parse_typed_waits_on(w) {
-                res?;
-            }
         }
         let edges = match &a.edges {
             Some(raw) => board::parse_edges(raw, a.id)?,
@@ -189,7 +211,7 @@ impl Engine {
             ));
         }
         if let Some(w) = a.waits_on.filter(|w| !w.is_empty()) {
-            if let Some(Ok(edge)) = board::parse_typed_waits_on(w) {
+            if let Some(edge) = board::parse_typed_waits_on(w) {
                 if edge.target == id {
                     return Err(format!(
                         "task \"{id}\" cannot have a {} edge to itself",
@@ -214,7 +236,10 @@ impl Engine {
             outcome: None,
             waits_on: a.waits_on.filter(|w| !w.is_empty()).map(String::from),
             edges,
+            bad_edges: Vec::new(),
             evidence: Vec::new(),
+            stalled: None,
+            archived: None,
             extra: Vec::new(),
         };
         self.next_seq += 1;
@@ -268,8 +293,7 @@ impl Engine {
         if let Some(w) = s.waits_on {
             if !w.is_empty() {
                 note::validate_outcome(w).map_err(|e| e.replacen("outcome", "waits_on", 1))?;
-                if let Some(res) = board::parse_typed_waits_on(w) {
-                    let edge = res?;
+                if let Some(edge) = board::parse_typed_waits_on(w) {
                     if edge.target == id {
                         return Err(format!(
                             "task \"{id}\" cannot have a {} edge to itself",
@@ -320,6 +344,11 @@ impl Engine {
             }
             if let Some(edges) = parsed_edges {
                 t.edges = edges;
+                t.bad_edges.clear();
+            }
+            if s.status.is_some() {
+                // Stalled by expiry: any status given answers "still doing?".
+                t.stalled = None;
             }
             if let Some(ev) = &s.evidence {
                 let mut seen: Vec<String> = Vec::new();
@@ -372,6 +401,7 @@ impl Engine {
             return;
         }
         t.status = status.to_string();
+        t.stalled = None;
         let parent = t.parent.clone();
         if is_open(status) {
             t.closed = None;
@@ -522,45 +552,48 @@ impl Engine {
                 cur = next;
             }
         }
-        // Validate typed edge targets on touched tasks, check no surviving task
-        // references a removed task, and enforce acyclicity across the board.
+        // An edge given in this call must name a task on the live board.
+        // Edges read from disk are not checked again: one may point into a
+        // project archived since, and must not stop later changes.
         for id in &touched {
             let Some(t) = self.board.get(id) else {
                 continue;
             };
-            for edge in &t.edges {
-                if !self.board.tasks.contains_key(&edge.target) {
+            let typed = t
+                .waits_on
+                .as_deref()
+                .and_then(board::parse_typed_waits_on)
+                .map(|e| ("waits_on", e));
+            let given = t.edges.iter().map(|e| ("edge", e.clone())).chain(typed);
+            for (what, edge) in given {
+                let known = self.loaded_edges.contains(&(id.clone(), edge.format()));
+                if !known && !self.board.tasks.contains_key(&edge.target) {
                     return Err(format!(
-                        "task \"{id}\" has edge {} naming missing task \"{}\"",
+                        "task \"{id}\" {what} {} names \"{}\", which is not on the live board. Check the id with libellus_board; an archived project's tasks cannot be named.",
                         edge.format(),
                         edge.target
                     ));
                 }
             }
-            if let Some(w) = &t.waits_on {
-                if let Some(Ok(edge)) = board::parse_typed_waits_on(w) {
-                    if !self.board.tasks.contains_key(&edge.target) {
-                        return Err(format!(
-                            "task \"{id}\" waits_on {} naming missing task \"{}\"",
-                            edge.format(),
-                            edge.target
-                        ));
-                    }
-                }
-            }
         }
         for removed in &self.report.removed {
             for t in self.board.tasks.values() {
-                if let Some(edge) = t.edges.iter().find(|e| e.target == *removed) {
+                let typed = t.waits_on.as_deref().and_then(board::parse_typed_waits_on);
+                if let Some(edge) = t
+                    .edges
+                    .iter()
+                    .chain(typed.iter())
+                    .find(|e| e.target == *removed)
+                {
                     return Err(format!(
-                        "cannot remove \"{removed}\": task \"{}\" references it via {}",
+                        "cannot remove \"{removed}\": task \"{}\" names it with {}. Drop that edge first (the same call is fine), or set \"{removed}\" to dropped.",
                         t.id,
                         edge.format()
                     ));
                 }
             }
         }
-        self.board.check_edge_cycles()?;
+        self.board.check_new_cycles(&self.loaded_pairs)?;
         Ok(())
     }
 
@@ -924,6 +957,17 @@ pub fn run(a: &Args) -> Result<Value, String> {
 fn run_in(store: &Store, a: &Args) -> Result<Value, String> {
     let agent = a.str("agent").unwrap_or_default();
     board::check_agent(agent, "agent")?;
+    if let Some(name) = a.str("restore") {
+        if let Some(extra) = ["ops", "outline", "parent", "replace"]
+            .iter()
+            .find(|k| a.has(k))
+        {
+            return Err(format!(
+                "restore brings back one archived project on its own: drop {extra}, or send it in a second call"
+            ));
+        }
+        return restore(store, agent, name);
+    }
     let ops = a.objects("ops").unwrap_or(&[]);
     let outline = a.str("outline");
     let replace = a.str("replace");
@@ -979,6 +1023,29 @@ fn run_in(store: &Store, a: &Args) -> Result<Value, String> {
     Ok(reply(&e.report, written, html))
 }
 
+/// Bring an archived project back onto the live board.
+fn restore(store: &Store, agent: &str, name: &str) -> Result<Value, String> {
+    let dir = board::board_dir(store)?;
+    fsx::make_private_dir(&dir)?;
+    let _lock = store.lock(Locked::Board)?;
+    let (project, ids) = board::restore_project(store, name, agent, &fsx::now_iso())?;
+    let live = board::load(store)?;
+    let html = crate::html::write_page(store, &live);
+    let mut p = vec![
+        ("restored", Value::String(project)),
+        ("folder", Value::str(name)),
+        (
+            "tasks",
+            Value::Array(ids.into_iter().map(Value::String).collect()),
+        ),
+    ];
+    match html {
+        Ok(path) => p.push(("html", Value::String(path.display().to_string()))),
+        Err(e) => p.push(("html_error", Value::String(e))),
+    }
+    Ok(Value::obj(p))
+}
+
 /// Write the changes found by the engine. Called under the board lock.
 fn save(
     store: &Store,
@@ -1016,38 +1083,8 @@ fn save(
         done.push(format!("removed {id}"));
     }
     for project in archive {
-        let base = board::archive_dir(store)?;
-        fsx::make_private_dir(&base)?;
-        let mut n = 1;
-        let (name, target) = loop {
-            let name = if n == 1 {
-                project.clone()
-            } else {
-                format!("{project}-{n}")
-            };
-            let target = fsx::join_id(&base, &name, 1)?;
-            if !fsx::path_exists_nofollow(&target) {
-                break (name, target);
-            }
-            n += 1;
-        };
-        fsx::make_private_dir(&target)?;
-        let mut subtree = vec![project.clone()];
-        subtree.extend(e.board.descendants(project));
-        for id in &subtree {
-            let from = board::task_path(&dir, id)?;
-            let to = board::task_path(&target, id)?;
-            fsx::rename(&from, &to).map_err(|err| {
-                stop(
-                    &done,
-                    format!("cannot move {} to {}: {err}", from.display(), to.display()),
-                )
-            })?;
-        }
-        for id in &subtree {
-            e.board.tasks.remove(id);
-        }
-        e.board.reindex();
+        let name =
+            board::archive_project(store, &mut e.board, project).map_err(|err| stop(&done, err))?;
         e.report.archived.push((project.clone(), name));
     }
     Ok(done.len())

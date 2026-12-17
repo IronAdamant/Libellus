@@ -1,11 +1,11 @@
-//! Opt-in ablation and quality telemetry ledger (`2.10.1`, `IDEA-16`).
+//! Opt-in quality outcome ledger and aggregate KPI report.
 //!
 //! Outcomes live in `.libellus/outcomes.jsonl` and are strictly opt-in: reads
 //! (`libellus ablation`, `libellus_ledger(ablation=true)`) NEVER create the
-//! file or the `.libellus/` store (`#153`). Only explicit writes
-//! (`libellus outcome`) append to it under `Locked::Outcomes`.
+//! file or the `.libellus/` store. Only explicit writes (`libellus outcome` or
+//! `libellus_ledger(outcome=...)`) append to it under `Locked::Outcomes`.
 //!
-//! Computes the 5 `IDEA-16` KPIs:
+//! Computes 5 aggregate quality KPIs (there are no A/B arms):
 //! 1. First-Pass Yield (`gen1_pass_rate`)
 //! 2. Clean-Slate Reset Lift (`gen2_pass_rate` on Gen-1 failures)
 //! 3. Mechanical Capture Ratio (`mechanical_capture_ratio`)
@@ -302,13 +302,30 @@ pub fn load_at(path: &Path) -> Result<Vec<Outcome>, String> {
 }
 
 /// Append one or more validated outcomes to `.libellus/outcomes.jsonl`.
-pub fn append_batch(store: &Store, outcomes: &[Outcome]) -> Result<u64, String> {
+/// Outcomes are keyed by `task_id`: a task already recorded (or repeated in
+/// the same batch) is skipped rather than double-counted. Returns
+/// `(recorded, skipped)`.
+pub fn append_batch(store: &Store, outcomes: &[Outcome]) -> Result<(u64, u64), String> {
     if outcomes.is_empty() {
         return Err("no outcomes to record".into());
     }
-    let mut payload = String::new();
     for o in outcomes {
         o.validate()?;
+    }
+    let _lock = store.lock(Locked::Outcomes)?;
+    let path = outcomes_path(store);
+    fsx::refuse_special(&path)?;
+    let existing = load_at(&path)?;
+    let mut seen: std::collections::HashSet<String> =
+        existing.into_iter().map(|o| o.task_id).collect();
+    let mut payload = String::new();
+    let mut recorded: u64 = 0;
+    let mut skipped: u64 = 0;
+    for o in outcomes {
+        if !seen.insert(o.task_id.clone()) {
+            skipped += 1;
+            continue;
+        }
         let mut line = o.to_line();
         line.push('\n');
         if line.len() > MAX_OUTCOME_LINE {
@@ -318,10 +335,11 @@ pub fn append_batch(store: &Store, outcomes: &[Outcome]) -> Result<u64, String> 
             ));
         }
         payload.push_str(&line);
+        recorded += 1;
     }
-    let _lock = store.lock(Locked::Outcomes)?;
-    let path = outcomes_path(store);
-    fsx::refuse_special(&path)?;
+    if recorded == 0 {
+        return Ok((0, skipped));
+    }
     let prev_len = match fsx::file_kind(&path)? {
         fsx::FileKind::Missing => 0,
         fsx::FileKind::Regular { len } => len,
@@ -341,7 +359,24 @@ pub fn append_batch(store: &Store, outcomes: &[Outcome]) -> Result<u64, String> 
         let _ = file.set_len(prev_len).and_then(|_| file.sync_all());
         return Err(format!("cannot append to {}: {e}", path.display()));
     }
-    Ok(outcomes.len() as u64)
+    Ok((recorded, skipped))
+}
+
+/// Record one outcome from a JSON object (MCP `libellus_ledger outcome={...}`).
+pub fn record_outcome_value(v: &Value) -> Result<Value, String> {
+    let outcome = Outcome::from_value(v, true)?;
+    let (store, created) = Store::open_or_create()?;
+    let (recorded, skipped) = append_batch(&store, std::slice::from_ref(&outcome))?;
+    let mut pairs = vec![
+        ("recorded", Value::uint(recorded)),
+        ("task_id", Value::str(&outcome.task_id)),
+        ("risk_tier", Value::str(&outcome.risk_tier)),
+    ];
+    if skipped > 0 {
+        pairs.push(("skipped", Value::uint(skipped)));
+        pairs.push(("already_recorded", Value::Bool(true)));
+    }
+    crate::store::say_created(Ok(Value::obj(pairs)), &store, created)
 }
 
 /// Read-only ablation KPI report from the current working directory.
@@ -359,8 +394,17 @@ pub fn report_from_cwd(risk_tier: Option<&str>) -> Result<Value, String> {
 pub fn report(store: &Store, risk_tier: Option<&str>) -> Result<Value, String> {
     check_filter_tier(risk_tier)?;
     let outcomes = load(store)?;
-    let (entries, _) = crate::meter::all_entries(store);
-    Ok(compute_report(&outcomes, &entries, risk_tier))
+    let (entries, warnings) = crate::meter::all_entries(store);
+    let mut v = compute_report(&outcomes, &entries, risk_tier);
+    if !warnings.is_empty() {
+        if let Value::Object(ref mut pairs) = v {
+            pairs.push((
+                "warnings".to_string(),
+                Value::Array(warnings.into_iter().map(Value::String).collect()),
+            ));
+        }
+    }
+    Ok(v)
 }
 
 #[derive(Default)]
@@ -412,7 +456,11 @@ pub fn compute_report(
     let mut lenses: BTreeMap<String, TrackStats> = BTreeMap::new();
     let mut critic_zero_streak: usize = 0;
 
+    let mut seen_tasks: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for o in outcomes {
+        if !seen_tasks.insert(o.task_id.as_str()) {
+            continue;
+        }
         if filter_tier.is_some_and(|t| o.risk_tier != t) {
             continue;
         }
@@ -547,7 +595,7 @@ pub fn compute_report(
         ("lenses", Value::Array(track_list(&lenses))),
     ]);
 
-    Value::obj(vec![
+    let mut pairs = vec![
         ("total_tasks", Value::uint(total.tasks)),
         ("gen1_passes", Value::uint(total.gen1_passes)),
         ("gen1_failures", Value::uint(total.gen1_failures)),
@@ -592,7 +640,18 @@ pub fn compute_report(
             "alerts",
             Value::Array(alerts.into_iter().map(Value::String).collect()),
         ),
-    ])
+    ];
+    if total.tasks == 0 {
+        let why = match filter_tier {
+            Some(t) if !outcomes.is_empty() => format!(
+                "Read {} outcome(s) from outcomes.jsonl; none matched risk_tier={t}. Run libellus ablation without --risk_tier to see all.",
+                seen_tasks.len()
+            ),
+            _ => "No outcomes recorded in outcomes.jsonl yet. Record one with libellus outcome or libellus_ledger outcome={...}.".into(),
+        };
+        pairs.push(("why_empty", Value::String(why)));
+    }
+    Value::obj(pairs)
 }
 
 fn accumulate(agg: &mut TierAgg, o: &Outcome, prefill: u64, decode: u64) {
@@ -861,13 +920,13 @@ pub fn run_outcome_cli(argv: &[String]) -> Result<Value, (i32, String)> {
             return Err((1, "nothing recorded: stdin held no lines".into()));
         }
         let (store, created) = Store::open_or_create().map_err(|e| (1, e))?;
-        let n = append_batch(&store, &batch).map_err(|e| (1, e))?;
-        return crate::store::say_created(
-            Ok(Value::obj(vec![("recorded", Value::uint(n))])),
-            &store,
-            created,
-        )
-        .map_err(|e| (1, e));
+        let (recorded, skipped) = append_batch(&store, &batch).map_err(|e| (1, e))?;
+        let mut pairs = vec![("recorded", Value::uint(recorded))];
+        if skipped > 0 {
+            pairs.push(("skipped", Value::uint(skipped)));
+        }
+        return crate::store::say_created(Ok(Value::obj(pairs)), &store, created)
+            .map_err(|e| (1, e));
     }
     let parsed = crate::cli::parse_flags(OUTCOME_PARAMS, argv).map_err(|e| (2, e))?;
     let s = |k: &str| parsed.get(k).and_then(Value::as_str);
@@ -920,21 +979,23 @@ pub fn run_outcome_cli(argv: &[String]) -> Result<Value, (i32, String)> {
     };
     outcome.validate().map_err(|e| (1, e))?;
     let (store, created) = Store::open_or_create().map_err(|e| (1, e))?;
-    let n = append_batch(&store, &[outcome.clone()]).map_err(|e| (1, e))?;
-    crate::store::say_created(
-        Ok(Value::obj(vec![
-            ("recorded", Value::uint(n)),
-            ("task_id", Value::str(&outcome.task_id)),
-            ("risk_tier", Value::str(&outcome.risk_tier)),
-        ])),
-        &store,
-        created,
-    )
-    .map_err(|e| (1, e))
+    let (recorded, skipped) = append_batch(&store, &[outcome.clone()]).map_err(|e| (1, e))?;
+    let mut pairs = vec![
+        ("recorded", Value::uint(recorded)),
+        ("task_id", Value::str(&outcome.task_id)),
+        ("risk_tier", Value::str(&outcome.risk_tier)),
+    ];
+    if skipped > 0 {
+        pairs.push(("skipped", Value::uint(skipped)));
+        pairs.push(("already_recorded", Value::Bool(true)));
+    }
+    crate::store::say_created(Ok(Value::obj(pairs)), &store, created).map_err(|e| (1, e))
 }
 
 /// CLI `libellus ablation [--json] [--risk_tier R0|R1|R2]`.
-pub fn run_ablation_cli(argv: &[String]) -> Result<Value, (i32, String)> {
+/// Without `--json`, returns a compact text summary; with `--json`, returns
+/// the full JSON object.
+pub fn run_ablation_cli(argv: &[String]) -> Result<String, (i32, String)> {
     let params = [
         Param {
             name: "json",
@@ -952,8 +1013,51 @@ pub fn run_ablation_cli(argv: &[String]) -> Result<Value, (i32, String)> {
         },
     ];
     let parsed = crate::cli::parse_flags(&params, argv).map_err(|e| (2, e))?;
+    let as_json = parsed.get("json").and_then(Value::as_bool) == Some(true);
     let tier = parsed.get("risk_tier").and_then(Value::as_str);
-    report_from_cwd(tier).map_err(|e| (1, e))
+    let val = report_from_cwd(tier).map_err(|e| (1, e))?;
+    if as_json {
+        Ok(format!("{}\n", val.to_json()))
+    } else {
+        Ok(format_text(&val))
+    }
+}
+
+/// Compact human-readable summary of a quality KPI report.
+pub fn format_text(v: &Value) -> String {
+    let tasks = v.get("total_tasks").and_then(Value::as_u64).unwrap_or(0);
+    let mut out = String::new();
+    if tasks == 0 {
+        let why = v
+            .get("why_empty")
+            .and_then(Value::as_str)
+            .unwrap_or("No outcomes recorded yet.");
+        out.push_str(&format!("Quality KPIs: 0 tasks. {why}\n"));
+    } else {
+        let num = |k: &str| match v.get(k) {
+            Some(Value::Number(n)) => n.as_str(),
+            _ => "n/a",
+        };
+        out.push_str(&format!(
+            "Quality KPIs ({tasks} tasks): gen1_pass_rate={} gen2_pass_rate={} mechanical_capture={} critic_precision={} prefill_to_decode={}\n",
+            num("gen1_pass_rate"),
+            num("gen2_pass_rate"),
+            num("mechanical_capture_ratio"),
+            num("critic_precision"),
+            num("prefill_to_decode_ratio"),
+        ));
+        if let Some(alerts) = v.get("alerts").and_then(Value::as_array) {
+            for a in alerts.iter().filter_map(Value::as_str) {
+                out.push_str(&format!("alert: {a}\n"));
+            }
+        }
+    }
+    if let Some(warnings) = v.get("warnings").and_then(Value::as_array) {
+        for w in warnings.iter().filter_map(Value::as_str) {
+            out.push_str(&format!("warning: {w}\n"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

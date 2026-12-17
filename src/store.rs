@@ -198,7 +198,7 @@ impl Store {
 
     /// Take the lock for `what`, or return `Ok(None)` when the store or lock
     /// file is read-only (`PermissionDenied` / `ReadOnlyFilesystem`), enabling
-    /// lockless read-only inspection in Ring-1 sandboxes.
+    /// lockless read-only inspection in read-only sandboxes.
     pub fn lock_or_readonly(
         &self,
         what: Locked,

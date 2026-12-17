@@ -23,6 +23,20 @@ pub const DEFAULT_PROJECT_DAYS: u64 = 3;
 /// Setting: an open question not asked or kept for this many days is put
 /// back to its author: answer, drop or keep.
 pub const DEFAULT_QUESTION_DAYS: u64 = 3;
+/// Setting: an open question nobody answered or kept for this many days is
+/// closed as "expired, unanswered" (never deleted; `keep` reopens it). A
+/// field report saw open questions go from 83 to 160 in six days while the
+/// means to close them went unused; a week leaves four days after the
+/// three-day "answer, drop or keep" line.
+pub const DEFAULT_EXPIRE_DAYS: u64 = 7;
+/// Setting: a `doing` task with no change for this many days moves to
+/// `blocked`, marked stalled (it was shown as stale from `doing_days`).
+pub const DEFAULT_STALL_DAYS: u64 = 7;
+/// Setting: an open project with no change anywhere in it for this many days
+/// is archived (moved to `board/archive/`, restored with one `restore` op).
+/// The same report saw a board still holding two orders of work a week after
+/// the order changed.
+pub const DEFAULT_ARCHIVE_DAYS: u64 = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
@@ -30,6 +44,12 @@ pub struct Settings {
     pub doing_days: u64,
     pub project_days: u64,
     pub question_days: u64,
+    /// 0: never.
+    pub expire_days: u64,
+    /// 0: never.
+    pub stall_days: u64,
+    /// 0: never.
+    pub archive_days: u64,
 }
 
 impl Default for Settings {
@@ -39,6 +59,9 @@ impl Default for Settings {
             doing_days: DEFAULT_DOING_DAYS,
             project_days: DEFAULT_PROJECT_DAYS,
             question_days: DEFAULT_QUESTION_DAYS,
+            expire_days: DEFAULT_EXPIRE_DAYS,
+            stall_days: DEFAULT_STALL_DAYS,
+            archive_days: DEFAULT_ARCHIVE_DAYS,
         }
     }
 }
@@ -46,6 +69,8 @@ impl Default for Settings {
 impl Settings {
     /// `LIBELLUS_STATE_DAYS`, `LIBELLUS_DOING_DAYS`, `LIBELLUS_PROJECT_DAYS`
     /// and `LIBELLUS_QUESTION_DAYS` (whole days, above 0), else the defaults.
+    /// `LIBELLUS_EXPIRE_DAYS`, `LIBELLUS_STALL_DAYS` and
+    /// `LIBELLUS_ARCHIVE_DAYS` take whole days too, and 0 there means never.
     pub fn from_env() -> Settings {
         let num = |var: &str, default: u64| {
             std::env::var(var)
@@ -60,8 +85,27 @@ impl Settings {
             doing_days: num("LIBELLUS_DOING_DAYS", DEFAULT_DOING_DAYS),
             project_days: num("LIBELLUS_PROJECT_DAYS", DEFAULT_PROJECT_DAYS),
             question_days: num("LIBELLUS_QUESTION_DAYS", DEFAULT_QUESTION_DAYS),
+            expire_days: or_never("LIBELLUS_EXPIRE_DAYS", DEFAULT_EXPIRE_DAYS),
+            stall_days: or_never("LIBELLUS_STALL_DAYS", DEFAULT_STALL_DAYS),
+            archive_days: or_never("LIBELLUS_ARCHIVE_DAYS", DEFAULT_ARCHIVE_DAYS),
         }
     }
+}
+
+/// A whole number of days from `var`, 0 meaning never; the default when the
+/// variable is unset or not a number.
+fn or_never(var: &str, default: u64) -> u64 {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+        .min(36_500)
+}
+
+/// True when `ts` is `days` days or more before `now`; never for 0 days or
+/// a value that is not a time.
+pub fn past(ts: &str, now: i64, days: u64) -> bool {
+    days > 0 && secs_since(ts, now).is_some_and(|s| s >= days as i64 * DAY)
 }
 
 /// Seconds from `ts` to `now`; 0 for a time ahead of the clock, `None` for

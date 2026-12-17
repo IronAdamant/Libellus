@@ -164,7 +164,9 @@ pub fn section(
     let when = |t: &board::Task| {
         let age = crate::age::of(&t.updated, now);
         if stale(t) {
-            format!(" ({age}, stale)")
+            format!(" ({age}, stale: still doing?)")
+        } else if t.status == "blocked" && t.stalled.is_some() {
+            format!(" ({age}, stalled: still doing?)")
         } else {
             format!(" ({age})")
         }
@@ -229,6 +231,9 @@ pub fn section(
         if stale(t) {
             row.push(("stale", Value::Bool(true)));
         }
+        if t.status == "blocked" && t.stalled.is_some() {
+            row.push(("stalled", Value::Bool(true)));
+        }
         rows.push(Value::obj(row));
     }
     let stale_mine = mine.iter().filter(|(_, _, t)| stale(t)).count();
@@ -247,7 +252,12 @@ pub fn section(
     if stale_mine > 0 {
         let tasks = if stale_mine == 1 { "task" } else { "tasks" };
         text.push_str(&format!(
-            "Stale: {stale_mine} doing {tasks} unchanged for {doing_days}d or more. Close each or set its status with libellus_plan.\n"
+            "Stale: {stale_mine} doing {tasks} unchanged for {doing_days}d or more: still doing? Close each or set its status with libellus_plan.{}\n",
+            if days.stall_days > 0 {
+                format!(" At {}d with no change it moves to blocked, stalled.", days.stall_days)
+            } else {
+                String::new()
+            }
         ));
     }
     let mut ordered: Vec<&board::Project> = projects.iter().collect();
@@ -314,7 +324,11 @@ pub fn section(
         .collect();
     let mut blocked_rows = Vec::new();
     for t in blocked.iter().take(max) {
-        let waits = t.waits_on.as_deref().unwrap_or("not said");
+        let waits = match (t.waits_on.as_deref(), t.stalled.is_some()) {
+            (Some(w), _) => w,
+            (None, true) => "nothing said; stalled: no change for days, still doing?",
+            (None, false) => "not said",
+        };
         text.push_str(&format!(
             "- blocked {} @{}: {} (waits on {waits}) ({})\n",
             t.id,

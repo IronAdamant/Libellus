@@ -79,7 +79,7 @@ impl FileLock {
 
     /// Take the lock at `path`, or return `Ok(None)` when the OS denies opening
     /// or locking it because of `PermissionDenied` or `ReadOnlyFilesystem`
-    /// (Ring-1 read-only sandbox fallback). Symlinks, non-regular files and
+    /// (read-only sandbox fallback). Symlinks, non-regular files and
     /// active lock contention still return `Err`.
     pub fn acquire_or_readonly(
         path: &Path,
@@ -123,7 +123,7 @@ impl FileLock {
 }
 
 /// True when the OS denied write/lock creation due to permissions or a
-/// read-only filesystem (`IDEA-05` Ring-1 sandbox).
+/// read-only filesystem (read-only sandbox).
 pub(crate) fn is_readonly_error(e: &io::Error) -> bool {
     matches!(
         e.kind(),

@@ -32,6 +32,7 @@ const KEYS: &[&str] = &[
     "promoted",
     "lane",
     "renewed",
+    "expired",
     "attempt",
     "failure_class",
     "next_role",
@@ -75,6 +76,11 @@ pub struct Note {
     /// When an open question was last kept (asked again). Its age for the
     /// brief's "answer, drop or keep" starts here. Added in 1.9.0.
     pub renewed: Option<String>,
+    /// When an open question nobody answered or kept was closed by expiry
+    /// (`LIBELLUS_EXPIRE_DAYS`). Its status is `resolved`, so an older
+    /// Libellus reads it as closed; `libellus_resolve keep` reopens it.
+    /// Added in 1.11.0.
+    pub expired: Option<String>,
     /// Validated FailureCapsule frontmatter on `kind: dead-end` notes. Added in 1.10.0.
     pub capsule: Option<crate::capsule::FailureCapsule>,
     pub body: String,
@@ -322,6 +328,11 @@ impl Note {
         self.kind == "context" && !self.tags.iter().any(|t| t == FROM_COMPACT)
     }
 
+    /// When an open question was last asked: kept (`renewed`), else written.
+    pub fn asked(&self) -> &str {
+        self.renewed.as_deref().unwrap_or(&self.created)
+    }
+
     /// The file text with a fresh `stamp` as the last frontmatter line. The
     /// stamp is the `sha256-c1` stamp of this same text without that line.
     pub fn render(&self) -> String {
@@ -371,6 +382,9 @@ impl Note {
         }
         if let Some(r) = &self.renewed {
             fm.push(("renewed", format!("renewed: {r}\n")));
+        }
+        if let Some(x) = &self.expired {
+            fm.push(("expired", format!("expired: {x}\n")));
         }
         if let Some(c) = &self.capsule {
             fm.extend(c.frontmatter_lines());
@@ -513,6 +527,12 @@ impl Note {
                 return Err(format!("renewed \"{r}\" is not YYYY-MM-DDTHH:MM:SSZ"));
             }
         }
+        let expired = get("expired").filter(|v| !v.is_empty());
+        if let Some(x) = &expired {
+            if !fsx::valid_timestamp(x) {
+                return Err(format!("expired \"{x}\" is not YYYY-MM-DDTHH:MM:SSZ"));
+            }
+        }
         let capsule = crate::capsule::FailureCapsule::parse_from_frontmatter(&kind, get, list)?;
         let (stamp, drifted) = match (get("stamp"), stamp_line) {
             (Some(v), Some((from, to))) => {
@@ -539,6 +559,7 @@ impl Note {
             superseded,
             lane,
             renewed,
+            expired,
             capsule,
             body,
             stamp,
@@ -819,6 +840,7 @@ mod tests {
             superseded: false,
             lane: None,
             renewed: None,
+            expired: None,
             capsule: None,
             body: "Line one.\n\n---\nstill body".into(),
             stamp: None,

@@ -159,7 +159,9 @@ fn a_doing_task_unchanged_for_days_is_marked_stale() {
     let brief = ok(&dir, &["brief"]);
     let board = section(&brief, "## Board\n");
     assert!(
-        board.contains("- [~] order > step-3: Step 3 (5d, stale)\n"),
+        // Since round 6 the mark asks the question: a stale `doing` task is
+        // moved to blocked, stalled, at LIBELLUS_STALL_DAYS (7).
+        board.contains("- [~] order > step-3: Step 3 (5d, stale: still doing?)\n"),
         "{brief}"
     );
     assert!(
@@ -167,7 +169,7 @@ fn a_doing_task_unchanged_for_days_is_marked_stale() {
         "{brief}"
     );
     assert!(
-        board.contains("Stale: 1 doing task unchanged for 3d or more. Close each or set its status with libellus_plan.\n"),
+        board.contains("Stale: 1 doing task unchanged for 3d or more: still doing? Close each or set its status with libellus_plan. At 7d with no change it moves to blocked, stalled.\n"),
         "{brief}"
     );
     let relaxed = ok_env(&dir, &["brief"], &[("LIBELLUS_DOING_DAYS", "7")]);

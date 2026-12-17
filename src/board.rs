@@ -113,16 +113,22 @@ pub fn parse_edges(raw: &[String], self_id: Option<&str>) -> Result<Vec<Edge>, S
     Ok(out)
 }
 
-/// When `waits_on` begins with `<edge-kind>:` for a known edge kind, parse it
-/// as a typed edge; otherwise return `None` so free-text `waits_on` keeps
-/// working unchanged.
-pub fn parse_typed_waits_on(w: &str) -> Option<Result<Edge, String>> {
+/// `waits_on` that is exactly `<edge-kind>:<task-id>` (`blocks:release`)
+/// is a typed edge. Anything else is free text, as in 1.9 and earlier, so
+/// `blocks: release until CI is green` stays a line of text.
+pub fn parse_typed_waits_on(w: &str) -> Option<Edge> {
     let (prefix, _) = w.split_once(':')?;
     if EDGE_KINDS.contains(&prefix) {
-        Some(Edge::parse(w))
+        Edge::parse(w).ok()
     } else {
         None
     }
+}
+
+/// True for an edge kind that orders work. `discovered-from` records where
+/// a task came from; it orders nothing, so it never makes a cycle.
+pub fn orders_work(kind: &str) -> bool {
+    kind != "discovered-from"
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -146,7 +152,17 @@ pub struct Task {
     pub waits_on: Option<String>,
     /// Cycle-checked typed edges (`blocks`, `validates`, `discovered-from`, `root-cause`, `supersedes`). Added in 1.10.0.
     pub edges: Vec<Edge>,
+    /// Entries of `edges` that do not parse (a hand edit, or a newer writer),
+    /// or that point at the task itself. Kept verbatim and written back,
+    /// named in the board's warnings, and gone when `edges` is set.
+    pub bad_edges: Vec<String>,
     pub evidence: Vec<String>,
+    /// When a `doing` task with no change for `LIBELLUS_STALL_DAYS` was moved
+    /// to `blocked`. Cleared by any later status change. Added in 1.11.0.
+    pub stalled: Option<String>,
+    /// On a project archived because nothing in it changed for
+    /// `LIBELLUS_ARCHIVE_DAYS`: when. Cleared by `restore`. Added in 1.11.0.
+    pub archived: Option<String>,
     /// Frontmatter lines whose key this version does not know. Kept verbatim.
     pub extra: Vec<note::Extra>,
 }
@@ -191,6 +207,8 @@ const KEYS: &[&str] = &[
     "waits_on",
     "edges",
     "evidence",
+    "stalled",
+    "archived",
 ];
 
 impl Task {
@@ -224,8 +242,9 @@ impl Task {
         if let Some(w) = &self.waits_on {
             fm.push(("waits_on", format!("waits_on: {w}\n")));
         }
-        if !self.edges.is_empty() {
-            let formatted: Vec<String> = self.edges.iter().map(Edge::format).collect();
+        if !self.edges.is_empty() || !self.bad_edges.is_empty() {
+            let mut formatted: Vec<String> = self.edges.iter().map(Edge::format).collect();
+            formatted.extend(self.bad_edges.iter().cloned());
             fm.push(("edges", format!("edges: [{}]\n", formatted.join(", "))));
         }
         if !self.evidence.is_empty() {
@@ -233,6 +252,12 @@ impl Task {
                 "evidence",
                 format!("evidence: [{}]\n", self.evidence.join(", ")),
             ));
+        }
+        if let Some(x) = &self.stalled {
+            fm.push(("stalled", format!("stalled: {x}\n")));
+        }
+        if let Some(x) = &self.archived {
+            fm.push(("archived", format!("archived: {x}\n")));
         }
         let mut s = String::from("---\n");
         s.push_str(&note::weave(&fm, &self.extra));
@@ -352,15 +377,6 @@ impl Task {
         let waits_on = get("waits_on").filter(|v| !v.is_empty());
         if let Some(w) = &waits_on {
             note::validate_outcome(w).map_err(|e| e.replacen("outcome", "waits_on", 1))?;
-            if let Some(res) = parse_typed_waits_on(w) {
-                let edge = res?;
-                if edge.target == id {
-                    return Err(format!(
-                        "task \"{id}\" cannot have a {} edge to itself",
-                        edge.kind
-                    ));
-                }
-            }
         }
         let raw_edges = match get("edges") {
             None => Vec::new(),
@@ -374,7 +390,20 @@ impl Task {
                 .map(String::from)
                 .collect(),
         };
-        let edges = parse_edges(&raw_edges, Some(id))?;
+        // An edge that does not parse is kept and reported, never a reason
+        // the whole board cannot load.
+        let mut edges = Vec::new();
+        let mut bad_edges = Vec::new();
+        for raw in raw_edges {
+            match Edge::parse(&raw) {
+                Ok(e) if e.target != id => {
+                    if !edges.contains(&e) {
+                        edges.push(e);
+                    }
+                }
+                _ => bad_edges.push(raw),
+            }
+        }
         let outcome = get("outcome").filter(|v| !v.is_empty());
         if let Some(o) = &outcome {
             note::validate_outcome(o)?;
@@ -396,6 +425,14 @@ impl Task {
                 "bad evidence pointer \"{bad}\" (use tool:reference)"
             ));
         }
+        let stalled = get("stalled").filter(|v| !v.is_empty());
+        if let Some(x) = &stalled {
+            stamp("stalled", x)?;
+        }
+        let archived = get("archived").filter(|v| !v.is_empty());
+        if let Some(x) = &archived {
+            stamp("archived", x)?;
+        }
         Ok(Task {
             id: id.to_string(),
             title,
@@ -411,7 +448,10 @@ impl Task {
             outcome,
             waits_on,
             edges,
+            bad_edges,
             evidence,
+            stalled,
+            archived,
             extra,
         })
     }
@@ -471,101 +511,148 @@ impl Board {
             })
             .collect();
         b.warnings.extend(notes);
-        b.check_edge_cycles()?;
+        let edges = b.edge_warnings();
+        b.warnings.extend(edges);
         Ok(b)
     }
 
-    /// Reject any cycle in typed board edges or task-id `waits_on` links.
-    /// Edges are oriented in prerequisite -> dependent order:
-    /// - `a` has `blocks:b` or `root-cause:b` => `a -> b`
-    /// - `a` has `validates:b`, `discovered-from:b`, `supersedes:b`, or
-    ///   plain `waits_on: b` => `b -> a`
+    /// The work-ordering graph: each pair `(before, after)` from typed edges
+    /// and from `waits_on` that names a task, in prerequisite -> dependent
+    /// order:
+    /// - `a` has `blocks:b` or `root-cause:b` => `a -> b` (a root cause is
+    ///   fixed before what it causes)
+    /// - `a` has `validates:b` or `supersedes:b`, or `waits_on` naming `b`
+    ///   (plain or typed) => `b -> a`
     ///
-    /// That catches every genuine same-kind or deadlock cycle while allowing
-    /// natural pairs like `impl` (`blocks:test`) + `test` (`validates:impl`).
-    pub fn check_edge_cycles(&self) -> Result<(), String> {
-        use std::collections::BTreeMap;
-        let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        let mut ids: Vec<&str> = self.tasks.keys().map(String::as_str).collect();
-        ids.sort();
-        for &id in &ids {
-            adj.entry(id).or_default();
-        }
-        for &id in &ids {
-            let t = &self.tasks[id];
-            for e in &t.edges {
-                if e.target == id {
-                    return Err(format!("cycle in board edges: {id} -> {id} ({})", e.kind));
-                }
-                if !self.tasks.contains_key(&e.target) {
+    /// `discovered-from` orders nothing and is left out. Edges whose target
+    /// is not on the live board (archived or removed) and self-edges are left
+    /// out too: they are reported by `edge_warnings`, never a cycle.
+    pub fn edge_pairs(&self) -> std::collections::BTreeSet<(String, String)> {
+        let mut out = std::collections::BTreeSet::new();
+        for (id, t) in &self.tasks {
+            let typed = t.edges.iter().cloned().chain(
+                t.waits_on
+                    .as_deref()
+                    .and_then(parse_typed_waits_on)
+                    .into_iter(),
+            );
+            for e in typed {
+                if e.target == *id || !orders_work(&e.kind) || !self.tasks.contains_key(&e.target) {
                     continue;
                 }
-                let target = self.tasks[&e.target].id.as_str();
                 match e.kind.as_str() {
-                    "blocks" | "root-cause" => adj.entry(id).or_default().push(target),
-                    _ => adj.entry(target).or_default().push(id),
-                }
+                    "blocks" | "root-cause" => out.insert((id.clone(), e.target.clone())),
+                    _ => out.insert((e.target.clone(), id.clone())),
+                };
             }
             if let Some(w) = &t.waits_on {
-                if let Some(Ok(e)) = parse_typed_waits_on(w) {
-                    if e.target == id {
-                        return Err(format!("cycle in board edges: {id} -> {id} ({})", e.kind));
-                    }
-                    if let Some(target_task) = self.tasks.get(&e.target) {
-                        let target = target_task.id.as_str();
-                        match e.kind.as_str() {
-                            "blocks" | "root-cause" => adj.entry(id).or_default().push(target),
-                            _ => adj.entry(target).or_default().push(id),
-                        }
-                    }
-                } else if let Some(target_task) = self.tasks.get(w) {
-                    let target = target_task.id.as_str();
-                    if target == id {
-                        return Err(format!("cycle in board edges: {id} -> {id} (waits_on)"));
-                    }
-                    adj.entry(target).or_default().push(id);
+                if w != id && self.tasks.contains_key(w) {
+                    out.insert((w.clone(), id.clone()));
                 }
             }
         }
-        for list in adj.values_mut() {
-            list.sort();
-            list.dedup();
+        out
+    }
+
+    /// A path `from -> ... -> to` along `pairs`, when there is one.
+    fn path_along(
+        pairs: &std::collections::BTreeSet<(String, String)>,
+        from: &str,
+        to: &str,
+    ) -> Option<Vec<String>> {
+        let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (a, b) in pairs {
+            adj.entry(a.as_str()).or_default().push(b.as_str());
         }
-        // 3-color DFS: 0 = unvisited, 1 = visiting (on stack), 2 = done.
-        let mut color: HashMap<&str, u8> = HashMap::with_capacity(ids.len());
-        let mut stack: Vec<&str> = Vec::new();
-        fn dfs<'a>(
-            u: &'a str,
-            adj: &BTreeMap<&'a str, Vec<&'a str>>,
-            color: &mut HashMap<&'a str, u8>,
-            stack: &mut Vec<&'a str>,
-        ) -> Result<(), String> {
-            color.insert(u, 1);
-            stack.push(u);
-            if let Some(neighbors) = adj.get(u) {
-                for &v in neighbors {
-                    match color.get(v).copied().unwrap_or(0) {
-                        1 => {
-                            let start = stack.iter().position(|&x| x == v).unwrap_or(0);
-                            let mut cycle: Vec<&str> = stack[start..].to_vec();
-                            cycle.push(v);
-                            return Err(format!("cycle in board edges: {}", cycle.join(" -> ")));
-                        }
-                        0 => dfs(v, adj, color, stack)?,
-                        _ => {}
-                    }
+        let mut prev: HashMap<&str, &str> = HashMap::new();
+        let mut queue = std::collections::VecDeque::from([from]);
+        let mut seen = std::collections::HashSet::from([from]);
+        while let Some(u) = queue.pop_front() {
+            if u == to {
+                let mut path = vec![to.to_string()];
+                let mut cur = to;
+                while cur != from {
+                    cur = prev[cur];
+                    path.push(cur.to_string());
+                }
+                path.reverse();
+                return Some(path);
+            }
+            for &v in adj.get(u).map(Vec::as_slice).unwrap_or(&[]) {
+                if seen.insert(v) {
+                    prev.insert(v, u);
+                    queue.push_back(v);
                 }
             }
-            stack.pop();
-            color.insert(u, 2);
-            Ok(())
         }
-        for &id in &ids {
-            if color.get(id).copied().unwrap_or(0) == 0 {
-                dfs(id, &adj, &mut color, &mut stack)?;
+        None
+    }
+
+    /// The first cycle among `pairs`, as `a -> b -> a`.
+    pub fn cycle_in(pairs: &std::collections::BTreeSet<(String, String)>) -> Option<String> {
+        pairs.iter().find_map(|(a, b)| {
+            Board::path_along(pairs, b, a).map(|mut p| {
+                p.insert(0, a.clone());
+                p.join(" -> ")
+            })
+        })
+    }
+
+    /// Refuse a cycle that an edge added since `before` closes. A cycle that
+    /// was already on the board when it was read (a hand edit, or a store
+    /// written before cycles were checked) does not stop other work: it is
+    /// reported, and the op that clears it goes through.
+    pub fn check_new_cycles(
+        &self,
+        before: &std::collections::BTreeSet<(String, String)>,
+    ) -> Result<(), String> {
+        let after = self.edge_pairs();
+        for (a, b) in after.difference(before) {
+            if let Some(mut p) = Board::path_along(&after, b, a) {
+                p.insert(0, a.clone());
+                return Err(format!(
+                    "cycle in board edges: {}. Drop one of these edges or waits_on links.",
+                    p.join(" -> ")
+                ));
             }
         }
         Ok(())
+    }
+
+    /// What is wrong with the edges as read, one line each: a cycle, entries
+    /// that do not parse, and work-ordering edges whose target is not on the
+    /// live board. None of these stops the board from loading.
+    pub fn edge_warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(c) = Board::cycle_in(&self.edge_pairs()) {
+            out.push(format!(
+                "cycle in board edges: {c}. The board still works; clear it with libellus_plan set edges (or waits_on \"\") on one of these tasks."
+            ));
+        }
+        let mut ids: Vec<&String> = self.tasks.keys().collect();
+        ids.sort();
+        for id in ids {
+            let t = &self.tasks[id];
+            for bad in &t.bad_edges {
+                out.push(format!(
+                    "board task \"{id}\" has edge \"{}\", which is not <kind>:<other-task-id>; it is kept but ignored. Clear it with libellus_plan set edges on \"{id}\".",
+                    fsx::clip(bad, 60)
+                ));
+            }
+            let dangling: Vec<String> = t
+                .edges
+                .iter()
+                .filter(|e| orders_work(&e.kind) && !self.tasks.contains_key(&e.target))
+                .map(Edge::format)
+                .collect();
+            if !dangling.is_empty() {
+                out.push(format!(
+                    "board task \"{id}\" has edges naming tasks not on the live board (archived or removed): {}. They are ignored; drop them with libellus_plan set edges on \"{id}\".",
+                    dangling.join(", ")
+                ));
+            }
+        }
+        out
     }
 
     /// Rebuild the child index, siblings in creation order.
@@ -803,6 +890,124 @@ pub fn load(store: &Store) -> Result<Board, String> {
     Ok(b)
 }
 
+/// Move `project` and every task under it from the live board into a new
+/// folder under `archive/` (`<project>`, or `<project>-2` and so on when
+/// that name is taken), and drop them from `board`. Returns the folder name.
+/// Called under the board lock.
+pub fn archive_project(store: &Store, board: &mut Board, project: &str) -> Result<String, String> {
+    let dir = board_dir(store)?;
+    let base = archive_dir(store)?;
+    fsx::make_private_dir(&base)?;
+    let mut n = 1;
+    let (name, target) = loop {
+        let name = if n == 1 {
+            project.to_string()
+        } else {
+            format!("{project}-{n}")
+        };
+        let target = fsx::join_id(&base, &name, 1)?;
+        if !fsx::path_exists_nofollow(&target) {
+            break (name, target);
+        }
+        n += 1;
+    };
+    fsx::make_private_dir(&target)?;
+    let mut subtree = vec![project.to_string()];
+    subtree.extend(board.descendants(project));
+    for id in &subtree {
+        let from = task_path(&dir, id)?;
+        let to = task_path(&target, id)?;
+        fsx::rename(&from, &to)
+            .map_err(|err| format!("cannot move {} to {}: {err}", from.display(), to.display()))?;
+    }
+    for id in &subtree {
+        board.tasks.remove(id);
+    }
+    board.reindex();
+    Ok(name)
+}
+
+/// Bring the archived project in folder `name` back onto the live board:
+/// every task file moves back, the project's `archived` mark is cleared, and
+/// a closed project is reopened as todo, so it is not archived again at the
+/// next write. Refused, with nothing moved, when a task id is already on
+/// the live board. Returns the project id and the ids moved. Called under
+/// the board lock.
+pub fn restore_project(
+    store: &Store,
+    name: &str,
+    agent: &str,
+    now: &str,
+) -> Result<(String, Vec<String>), String> {
+    let dir = board_dir(store)?;
+    let base = archive_dir(store)?;
+    if !valid_task_id(name) {
+        return Err(format!(
+            "restore \"{}\" is not an archive folder name",
+            fsx::clip(name, 60)
+        ));
+    }
+    let from_dir = fsx::join_id(&base, name, 1)?;
+    let folders = || {
+        load_archive(store)
+            .map(|a| a.into_iter().map(|a| a.name).collect::<Vec<_>>().join(", "))
+            .unwrap_or_default()
+    };
+    if !from_dir.is_dir() {
+        let list = folders();
+        return Err(format!(
+            "no archived project \"{name}\". Archive folders: {}. List them with libellus_board include_archived.",
+            if list.is_empty() { "none".to_string() } else { list }
+        ));
+    }
+    let (tasks, _) = read_folder(&from_dir, false)?;
+    let arch = Board::from_tasks(tasks)?;
+    let live = load(store)?;
+    let clash: Vec<&String> = arch
+        .tasks
+        .keys()
+        .filter(|id| live.tasks.contains_key(*id))
+        .collect();
+    if let Some(id) = clash.first() {
+        return Err(format!(
+            "cannot restore \"{name}\": task \"{id}\" is already on the live board. Rename or drop the live one first."
+        ));
+    }
+    let Some(root) = arch.roots().first().cloned() else {
+        return Err(format!("archive folder \"{name}\" holds no tasks"));
+    };
+    fsx::make_private_dir(&dir)?;
+    let mut moved = Vec::new();
+    for id in arch.tasks.keys() {
+        let from = task_path(&from_dir, id)?;
+        let to = task_path(&dir, id)?;
+        fsx::rename(&from, &to).map_err(|err| {
+            format!(
+                "restore stopped: cannot move {} to {}: {err}. Moved so far: {}. Run libellus check.",
+                from.display(),
+                to.display(),
+                if moved.is_empty() { "none".to_string() } else { moved.join(", ") }
+            )
+        })?;
+        moved.push(id.clone());
+    }
+    let _ = fs::remove_dir(&from_dir);
+    let mut t = arch.tasks[&root].clone();
+    t.archived = None;
+    if !is_open(&t.status) {
+        t.status = "todo".to_string();
+        t.closed = None;
+        t.closed_by = None;
+    }
+    t.updated = now.to_string();
+    t.updated_by = agent.to_string();
+    let path = task_path(&dir, &root)?;
+    fsx::write_atomic(&path, t.render().as_bytes(), true)
+        .map_err(|e| format!("restored \"{name}\" but could not clear its mark: {e}"))?;
+    moved.sort();
+    Ok((root, moved))
+}
+
 /// One archived project: its folder name under `archive/` and its tasks.
 pub struct Archived {
     pub name: String,
@@ -976,6 +1181,9 @@ pub fn task_line(t: &Task, caller: &str) -> String {
     if let Some(w) = &t.waits_on {
         line.push_str(&format!(" (waits on {w})"));
     }
+    if t.stalled.is_some() && t.status == "blocked" {
+        line.push_str(" (stalled: no change for days; still doing? set status)");
+    }
     if !t.edges.is_empty() {
         let formatted: Vec<String> = t.edges.iter().map(Edge::format).collect();
         line.push_str(&format!(" [{}]", formatted.join(", ")));
@@ -1054,7 +1262,10 @@ mod tests {
             outcome: None,
             waits_on: None,
             edges: Vec::new(),
+            bad_edges: Vec::new(),
             evidence: vec!["adsertio:c-1".into()],
+            stalled: None,
+            archived: None,
             extra: Vec::new(),
         }
     }

@@ -10,6 +10,7 @@ pub mod capsule;
 pub mod check;
 pub mod cli;
 pub mod doctor;
+pub mod expire;
 pub mod fsx;
 pub mod groups;
 pub mod hook;

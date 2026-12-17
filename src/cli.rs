@@ -24,13 +24,16 @@ USAGE
   libellus resolve --agent A --id I --outcome TEXT [--supersede]
   libellus resolve --agent A --items '[{"id":"...","outcome":"..."}]'   (or --items-file PATH)
   libellus resolve --agent A --lane SLUG [--outcome TEXT]     close every open question of a lane
-  libellus resolve --agent A --keep ID...                     keep old questions open (renewed)
+  libellus resolve --agent A --keep ID...                     keep old questions open (renewed);
+                                                              reopens a question closed by expiry
   libellus plan --agent A --ops '[{"add":{"title":"...","edges":["blocks:b"]}}, {"set":{"id":"x","if_assignee":"main","status":"done"}}]'
   libellus plan --agent A --outline-file PATH [--parent ID]   (or --ops-file, --outline TEXT)
   libellus plan --agent A --replace PROJECT --outline TEXT    make the outline the project's whole list
+  libellus plan --agent A --restore FOLDER                    bring an archived project back (alone)
   libellus board --agent A [--owner A] [--project ID] [--open_only false] [--include_archived]
   libellus board --html [--out PATH]          write the read-only page (default .libellus/board.html)
   libellus ls --agent A [--kind K] [--status S] [--limit N] [--offset N] [--before_id ID] [--bodies]
+                [--expired]           only questions closed by expiry
   libellus brief --agent A [--max_items N] [--host text|cursor]
                                               print the compaction brief as text
   libellus promote --agent A --id I [--scope SCOPE] [--target relatum|docs]
@@ -51,7 +54,7 @@ USAGE
                    [--caught_by C]... [--at TIME] | --stdin
                                       append opt-in task quality outcomes to outcomes.jsonl
   libellus ablation [--risk_tier R0|R1|R2] [--json]
-                                      compute the 5 IDEA-16 quality KPIs & 30-task pruning report
+                                      compute the 5 quality KPIs and the 30-task pruning report
   libellus ready [--json]             is the store set up? (one line; exit 0)
   libellus ledger --agent A --archive   move the ledger into archive/ and start a fresh one
   libellus hook --agent NAME [--host cursor|claude|agy|generic]
@@ -154,7 +157,13 @@ pub fn run(args: &[String], as_mcp: bool) -> i32 {
         }
         "ready" => crate::ready::run(&args[1..]),
         "outcome" => finish_coded(crate::ablation::run_outcome_cli(&args[1..])),
-        "ablation" => finish_coded(crate::ablation::run_ablation_cli(&args[1..])),
+        "ablation" => match crate::ablation::run_ablation_cli(&args[1..]) {
+            Ok(text) => write_out(&text),
+            Err((code, msg)) => {
+                eprintln!("error: {msg}");
+                code
+            }
+        },
         "hook-run" => crate::hook::run(&args[1..]),
         "board" if args[1..].iter().any(|a| a == "--html") => board_html(&args[1..]),
         "hook" => match crate::hook::from_argv(&args[1..]) {
@@ -374,7 +383,7 @@ pub(crate) fn parse_flags(params: &[Param], argv: &[String]) -> Result<Value, St
             (Kind::Str, Some(v)) => {
                 pairs.push((flag, Value::str(v.as_str())));
             }
-            (Kind::Object(_) | Kind::Objects(..) | Kind::Batch(..), Some(v)) => {
+            (Kind::Object(_) | Kind::FreeObject | Kind::Objects(..) | Kind::Batch(..), Some(v)) => {
                 let parsed = crate::json::parse(&v)
                     .map_err(|e| format!("--{shown} is not valid JSON: {e}"))?;
                 pairs.push((flag, parsed));
@@ -389,7 +398,7 @@ pub(crate) fn parse_flags(params: &[Param], argv: &[String]) -> Result<Value, St
 fn file_flag(p: &Param) -> bool {
     matches!(
         p.kind,
-        Kind::Objects(..) | Kind::Batch(..) | Kind::Object(_)
+        Kind::Objects(..) | Kind::Batch(..) | Kind::Object(_) | Kind::FreeObject
     ) || p.name == "outline"
 }
 

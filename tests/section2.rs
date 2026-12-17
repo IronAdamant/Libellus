@@ -1,6 +1,6 @@
 //! Section 2 (`v1.10.0`) integration tests:
 //! - `2.10.1`: Opt-in `outcomes.jsonl`, `libellus outcome` / `libellus ablation` /
-//!   `libellus_ledger(ablation=true)`, all 5 `IDEA-16` KPIs, `< 0.80` critic
+//!   `libellus_ledger(ablation=true)`, all 5 quality KPIs, `< 0.80` critic
 //!   precision alert, spend-ledger token cross-referencing, 30-task zero-catch
 //!   pruning report, and `#153` read-side non-creation.
 //! - `2.10.2`: Durable Git-tracked docs promotion (`--target docs` ->
@@ -260,7 +260,7 @@ fn failure_capsule_validation_round_trip_and_docs_promotion() {
     ));
     assert!(err.contains("dead-end"), "{err}");
 
-    // brief_attribution_checked: false is refused fail-closed (PA-04).
+    // brief_attribution_checked: false is refused fail-closed.
     let err = fails(&cli(
         &dir,
         &[
@@ -273,7 +273,8 @@ fn failure_capsule_validation_round_trip_and_docs_promotion() {
             r#"{"attempt":"gen-1","failure_class":"deterministic_regression","next_role":"builder","brief_attribution_checked":false}"#,
         ],
     ));
-    assert!(err.contains("PA-04"), "{err}");
+    assert!(err.contains("brief_attribution_checked"), "{err}");
+    assert!(!err.contains("PA-04"), "{err}");
 
     // Full validated FailureCapsule via MCP.
     let cap_call = call(

@@ -429,7 +429,7 @@ fn a_project_list_is_replaced_in_one_call_and_old_projects_say_so() {
     // The limit is a setting.
     let relaxed = ok_env(&dir, &["brief"], &[("LIBELLUS_PROJECT_DAYS", "7")]);
     assert!(
-        relaxed.contains("old-order > old-step: Old step (5d, stale)"),
+        relaxed.contains("old-order > old-step: Old step (5d, stale: still doing?)"),
         "{relaxed}"
     );
     assert!(!relaxed.contains("possibly stale"), "{relaxed}");

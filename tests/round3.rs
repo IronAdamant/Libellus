@@ -472,13 +472,8 @@ fn read_only_tools_are_marked_and_the_others_are_not() {
             .and_then(|a| a.get("readOnlyHint"))
             .and_then(Value::as_bool)
             == Some(true);
-        let should = [
-            "libellus_get",
-            "libellus_ls",
-            "libellus_brief",
-            "libellus_board",
-        ]
-        .contains(&name);
+        // The brief is not read-only since round 6: it closes what expired.
+        let should = ["libellus_get", "libellus_ls", "libellus_board"].contains(&name);
         assert_eq!(marked, should, "{name}");
     }
 }

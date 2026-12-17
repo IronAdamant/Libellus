@@ -1,7 +1,7 @@
 //! Promote one private note into a Relatum store (default) or into
 //! Git-tracked durable docs (`--target docs`: `docs/decisions/<slug>.md` for
 //! ratified `decision` notes and `docs/invariants.md` for `dead-end`
-//! invariants, `2.10.2` / `IDEA-15`).
+//! invariants).
 //!
 //! Relatum is not run and its crate is not copied. This writes the same
 //! markdown Relatum would: flat frontmatter (`kind`, `summary`, `author`,
@@ -124,7 +124,9 @@ pub fn promote_docs(agent: &str, id: &str) -> Result<Value, String> {
     let marker = format!("<!-- libellus:source={source} -->");
     if let Some(existing) = note.promoted.clone() {
         if !existing.starts_with("docs:") {
-            return Err(format!("note \"{id}\" is already promoted as {existing}"));
+            return Err(format!(
+                "note \"{id}\" is already promoted as {existing}; a note can be promoted to only one target (relatum or docs)"
+            ));
         }
         if let Some(reply) = check_existing_docs(&store, id, &note, &existing, &source, &marker)? {
             return Ok(reply);
@@ -146,9 +148,9 @@ pub fn promote_docs(agent: &str, id: &str) -> Result<Value, String> {
 }
 
 /// Repo root where Git-tracked `docs/` lives. When `LIBELLUS_DIR` points to an
-/// externalized scratch store (`IDEA-15` durability split), anchor `docs/` at
-/// the active Git repository root (walking up from CWD for `.git`, else CWD)
-/// rather than beside the external scratch store.
+/// externalized scratch store, anchor `docs/` at the active Git repository root
+/// (walking up from CWD for `.git`, else CWD) rather than beside the external
+/// scratch store.
 fn docs_root(store: &Store) -> Result<PathBuf, String> {
     let external =
         std::env::var_os("LIBELLUS_DIR").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
@@ -178,6 +180,37 @@ fn doc_slug(id: &str) -> String {
     }
 }
 
+/// True when `marker` appears as a standalone line outside fenced code blocks.
+/// Matching with plain `str::contains` is fooled when another promoted note
+/// quotes the marker inside a code block or paragraph.
+fn has_source_marker(text: &str, marker: &str) -> bool {
+    let mut fence: Option<(u8, usize)> = None;
+    for raw in text.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let trimmed = line.trim_start();
+        if let Some((ch, len)) = fence {
+            let count = trimmed.bytes().take_while(|&b| b == ch).count();
+            if count >= len && trimmed[count..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        let first = trimmed.as_bytes().first().copied();
+        if matches!(first, Some(b'`' | b'~')) {
+            let ch = first.unwrap();
+            let count = trimmed.bytes().take_while(|&b| b == ch).count();
+            if count >= 3 {
+                fence = Some((ch, count));
+                continue;
+            }
+        }
+        if line == marker {
+            return true;
+        }
+    }
+    false
+}
+
 fn check_existing_docs(
     store: &Store,
     id: &str,
@@ -193,7 +226,7 @@ fn check_existing_docs(
         let path = fsx::join_child(&decisions_dir, &[rel])?;
         if matches!(fsx::file_kind(&path)?, fsx::FileKind::Regular { .. }) {
             let text = fsx::read_strict(&path)?;
-            if text.contains(marker) {
+            if has_source_marker(&text, marker) {
                 return Ok(Some(docs_reply(
                     id,
                     existing,
@@ -209,7 +242,7 @@ fn check_existing_docs(
         let path = fsx::join_child(&docs_dir, &["invariants.md"])?;
         if matches!(fsx::file_kind(&path)?, fsx::FileKind::Regular { .. }) {
             let text = fsx::read_strict(&path)?;
-            if text.contains(marker) {
+            if has_source_marker(&text, marker) {
                 return Ok(Some(docs_reply(
                     id,
                     existing,
@@ -247,7 +280,7 @@ fn export_decision_doc(
         let promoted_ref = format!("docs:decisions/{file_name}");
         if matches!(fsx::file_kind(&path)?, fsx::FileKind::Regular { .. }) {
             let existing_text = fsx::read_strict(&path)?;
-            if existing_text.contains(marker) {
+            if has_source_marker(&existing_text, marker) {
                 if note.promoted.as_deref() != Some(promoted_ref.as_str()) {
                     note.promoted = Some(promoted_ref.clone());
                     let note_text = note.seal();
@@ -314,7 +347,7 @@ fn export_invariant_doc(
         _ => return Err(format!("{} is not a regular file", inv_path.display())),
     };
     if let Some(text) = &existing {
-        if text.contains(marker) {
+        if has_source_marker(text, marker) {
             if note.promoted.as_deref() != Some(promoted_ref.as_str()) {
                 note.promoted = Some(promoted_ref.clone());
                 let note_text = note.seal();
@@ -773,6 +806,7 @@ mod tests {
             superseded: false,
             lane: None,
             renewed: None,
+            expired: None,
             capsule: None,
             body: String::new(),
             stamp: None,

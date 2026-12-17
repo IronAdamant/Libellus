@@ -720,6 +720,7 @@ fn write_new(
             superseded: false,
             lane: new.lane.clone(),
             renewed: None,
+            expired: None,
             capsule: new.capsule.clone(),
             body: new.body.clone(),
             stamp: None,
@@ -951,7 +952,8 @@ fn close_lane(
 }
 
 /// Keep open questions: each is asked again, its age for "answer, drop or
-/// keep" starting now. A bad id is refused alone.
+/// keep" starting now. A question closed by expiry is reopened the same
+/// way. A bad id is refused alone.
 fn keep(store: &Store, agent: &str, ids: &[&str]) -> Result<Value, String> {
     if ids.is_empty() {
         return Err("keep is empty; pass the ids of open questions to keep".into());
@@ -964,9 +966,10 @@ fn keep(store: &Store, agent: &str, ids: &[&str]) -> Result<Value, String> {
                 return Err(format!("id \"{id}\" appears twice in keep"));
             }
             let n = note::load_one(store, agent, id)?;
-            if n.kind != "question" || n.status != "open" {
+            let expired = n.status == "resolved" && n.expired.is_some();
+            if n.kind != "question" || (n.status != "open" && !expired) {
                 return Err(format!(
-                    "note \"{id}\" is a {} {}; keep is for open questions",
+                    "note \"{id}\" is a {} {}; keep is for open questions and questions closed by expiry",
                     n.status, n.kind
                 ));
             }
@@ -987,11 +990,18 @@ fn keep(store: &Store, agent: &str, ids: &[&str]) -> Result<Value, String> {
     }
     let now = fsx::now_iso();
     let mut done: Vec<String> = Vec::new();
+    let mut reopened: Vec<String> = Vec::new();
     for id in &good {
         let path = note::note_path(store, agent, id)?;
         let _lock = store.lock(Locked::Notes(agent))?;
         let mut n = note::load_one(store, agent, id)?;
         n.renewed = Some(now.clone());
+        if n.status == "resolved" && n.expired.is_some() {
+            n.status = "open".to_string();
+            n.expired = None;
+            n.body = note::append_outcome(&n.body, "Reopened: kept after it expired.");
+            reopened.push(id.to_string());
+        }
         let text = n.seal();
         fsx::write_atomic(&path, text.as_bytes(), true).map_err(|e| {
             format!(
@@ -1024,6 +1034,12 @@ fn keep(store: &Store, agent: &str, ids: &[&str]) -> Result<Value, String> {
         Value::Array(done.into_iter().map(Value::String).collect()),
     ));
     pairs.push(("renewed", Value::String(now)));
+    if !reopened.is_empty() {
+        pairs.push((
+            "reopened",
+            Value::Array(reopened.into_iter().map(Value::String).collect()),
+        ));
+    }
     if !refused.is_empty() {
         pairs.push((
             "refused",

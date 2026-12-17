@@ -76,9 +76,12 @@ pub fn write_atomic(dest: &Path, bytes: &[u8], overwrite: bool) -> Result<(), St
 }
 
 /// Create-only fallback when `hard_link` is blocked (e.g., restricted Windows
-/// sandboxes or filesystems without hard links). On Windows, `MoveFileExW`
-/// with flags `0` atomically moves the synced temp file and fails if `dest`
-/// already exists.
+/// sandboxes or filesystems without hard links).
+/// - On Windows, `MoveFileExW` with flags `0` atomically moves the synced temp
+///   file and fails if `dest` already exists.
+/// - Off Windows, `create_new(true)` (`O_CREAT | O_EXCL`) refuses to overwrite
+///   an existing destination, though concurrent readers can observe the file
+///   while its bytes are being written (exclusive, not atomic).
 #[cfg(windows)]
 fn link_fallback(
     tmp: &Path,
@@ -587,6 +590,30 @@ mod tests {
             .filter(|n| n.to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(strays.is_empty(), "{strays:?}");
+    }
+
+    #[test]
+    fn link_fallback_creates_exclusively_and_never_overwrites() {
+        let d = scratch("link-fallback");
+        let tmp = d.join(".tmp-src");
+        let dest = d.join("created.md");
+        fs::write(&tmp, b"first").unwrap();
+        let mut guard = TempGuard {
+            path: tmp.clone(),
+            armed: true,
+        };
+        link_fallback(&tmp, &dest, b"first", &mut guard).unwrap();
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "first");
+
+        let tmp2 = d.join(".tmp-src2");
+        fs::write(&tmp2, b"second").unwrap();
+        let mut guard2 = TempGuard {
+            path: tmp2.clone(),
+            armed: true,
+        };
+        let err = link_fallback(&tmp2, &dest, b"second", &mut guard2).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "first");
     }
 
     #[test]

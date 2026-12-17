@@ -711,7 +711,7 @@ pub fn read_summed(store: &Store, agent: &str) -> Result<Summed, String> {
 /// Read one agent's ledger under its lock and refresh `ledger.meta` when the
 /// file is a clean sum. Brief and ledger use this so the next spend can skip
 /// the parse. When lock creation fails with `PermissionDenied` or
-/// `ReadOnlyFilesystem` (Ring-1 read-only sandbox), falls back to lockless
+/// `ReadOnlyFilesystem` (a read-only sandbox), falls back to lockless
 /// read-only parsing without touching `ledger.meta`. A hard read error is
 /// returned as-is; callers that must stay up (the brief) turn it into
 /// `ledger_error`.

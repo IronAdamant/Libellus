@@ -128,17 +128,20 @@ rewrite the file; the next resolve or promote writes it with LF.
 | `superseded` | no | `true` when the note was marked replaced. Absent means it was not |
 | `evidence` | no | Pointers, each `tool:reference` (see below) |
 | `tags` | no | Slugs |
-| `promoted` | no | Relatum note id written by `libellus_promote` |
+| `promoted` | no | Relatum note id, or `docs:decisions/<slug>.md` / `docs:invariants.md#<slug>` written by `libellus_promote` (targets are exclusive: one promotion target per note) |
 | `lane` | no | A slug: the lane (or scope) the note belongs to. Since 1.9.0 |
 | `renewed` | no | UTC time an open question was last kept (asked again). Since 1.9.0 |
+| `expired` | no | UTC time an unanswered open question was closed by expiry (`LIBELLUS_EXPIRE_DAYS`). `status` is `resolved`; `libellus_resolve keep` reopens it and clears `expired` |
+| `attempt`, `failure_class`, `next_role`, `brief_attribution_checked`, `failing_command`, `error_signature`, `causal_fact`, `forbidden_dead_end`, `guardrail`, `target_scope` | no | Optional `FailureCapsule` fields on `kind: dead-end` notes (10 single-line fields, at most 12 lines with `---` delimiters; when any is present, the first 4 are required and `brief_attribution_checked` must be `true`) |
 | `stamp` | no on read, always written | The note's Sigillum stamp (section 2.1) |
 
 Libellus writes the keys in the order of this table: `kind`, `status`,
 `summary`, `agent`, `created`, then `seq`, `superseded`, `evidence`, `tags`,
-`promoted`, `lane` and `renewed` when set, and `stamp` last, just before the
-closing `---`. Reading accepts any order. A note written by 1.8.0 or earlier
-has no `lane` or `renewed` and reads, renders and stamps exactly as before;
-1.7 and 1.8 read a note that has them and keep the lines as unknown keys.
+`promoted`, `lane`, `renewed`, `expired` and capsule fields when set, and
+`stamp` last, just before the closing `---`. Reading accepts any order. A note
+written by 1.8.0 or earlier has no `lane`, `renewed`, `expired` or capsule
+fields and reads, renders and stamps exactly as before; 1.7+ readers keep new
+frontmatter lines as unknown keys.
 
 Unknown keys (since 1.7.0). A frontmatter line whose key this version does not
 know, written by a newer Libellus or another tool, is kept: read as is, kept
@@ -277,7 +280,28 @@ holds `cache_read` and `cache_write`, read as 0 when absent.
 `libellus spend --stdin` writes many lines under one lock per agent, all or
 nothing. Meter readings are `.libellus/readings.jsonl`, one object per line:
 `{"ts":"2026-11-29T06:28:00Z","limit":"weekly","percent":87}`, under
-`locks/readings.lock`. A board task file may carry `waits_on: <one line>`.
+`locks/readings.lock`.
+
+### 3.1 Outcomes and quality KPIs
+
+Task outcomes live in `.libellus/outcomes.jsonl` under `locks/outcomes.lock`
+(16 MiB file cap, 64 KiB line cap). The file is opt-in: read calls (`libellus
+ablation`, `libellus_ledger` with `ablation: true`) never create `.libellus/`
+or `outcomes.jsonl`.
+
+Record outcomes via `libellus outcome` (CLI flags or `--stdin`) or MCP
+`libellus_ledger` with `outcome: {task_id, risk_tier, gen1_pass, ...}` (alone).
+Outcomes are keyed by `task_id`: a repeat `task_id` is skipped on write and
+counted once on read.
+
+`libellus ablation [--risk_tier R0|R1|R2] [--json]` and `libellus_ledger`
+`ablation: true` compute aggregate quality KPIs across recorded outcomes (there
+are no A/B arms): `gen1_pass_rate`, `gen2_pass_rate`,
+`mechanical_capture_ratio`, `critic_precision` (with `< 0.80` alert),
+`prefill_to_decode_ratio` by risk tier (cross-referencing spend ledgers when
+omitted; unreadable ledgers are listed in `warnings`), and a 30-task zero-catch
+pruning report for playbooks and lenses. Without `--json`, `libellus ablation`
+prints a compact text summary; when empty, the JSON report includes `why_empty`.
 
 One JSON object per line, appended, never rewritten:
 
@@ -437,7 +461,11 @@ evidence: [adsertio:claim-7, trammel:plan-3/step-2]
 | `seq` | yes | Creation order from `board/seq`. Siblings are listed by it |
 | `closed`, `closed_by` | when closed | Set exactly when the status is `done` or `dropped`. `closed_by` is an agent, or `children` |
 | `outcome` | no | One line, like a resolve outcome |
+| `waits_on` | no | Free text, a task id, or a typed edge `<kind>:<task-id>`. Free text containing a colon (e.g. `blocks: release until CI is green`) is kept as plain text |
+| `edges` | no | Typed directed edges: `<kind>:<task-id>` where `<kind>` is `blocks`, `validates`, `discovered-from`, `root-cause`, or `supersedes` |
 | `evidence` | no | Pointers, `tool:reference`, as in notes |
+| `stalled` | no | UTC time a stale `doing` task was moved to `blocked` by expiry (`LIBELLUS_STALL_DAYS`); cleared by any status change |
+| `archived` | no | UTC time a stale open project was archived by expiry (`LIBELLUS_ARCHIVE_DAYS`); cleared by `restore` |
 
 Parsing is as strict as a note: a malformed line, a repeated key, a bad
 value of a known key, a missing field, an open status with `closed` set, or
@@ -470,12 +498,36 @@ starts at the highest `seq` on the board, and a damaged one is an error.
   folder is taken. Archived tasks keep their files for history and the
   page. They are never in the brief, cannot be changed, and their ids can
   be used again on the live board.
-- Any agent may change any task. `updated_by` records who.
+- Any agent may change any task. `updated_by` records who. Passing
+  `if_assignee` on a `set` op performs a compare-and-swap check (no expiry):
+  the op succeeds only if the task's current `owner` matches `if_assignee`.
+- Typed edges order work in prerequisite -> dependent order: `blocks:b` and
+  `root-cause:b` on `a` mean `a -> b` (a root cause is fixed before what it
+  causes); `validates:b`, `supersedes:b`, and plain `waits_on: b` on `a` mean
+  `b -> a`. `discovered-from:b` records provenance and is not a dependency.
+- The board cannot lock itself on load: a cycle, dangling edge, or malformed
+  edge already on disk is reported in `warnings` while the board still loads
+  and accepts ops (including the op that clears it). Only a cycle closed by a
+  new edge is refused. An existing edge into an archived project does not fail
+  later `set` ops; only newly given edges must name a task on the live board.
+- Expiry by default (run on `libellus_brief`): an open question not answered or
+  kept for `LIBELLUS_EXPIRE_DAYS` (default 7) closes as `resolved` with
+  `expired` set (`libellus_resolve keep` reopens it); a `doing` task unchanged
+  for `LIBELLUS_STALL_DAYS` (default 7) moves to `blocked` with `stalled` set;
+  an open project with no change for `LIBELLUS_ARCHIVE_DAYS` (default 7) moves
+  to `board/archive/` with `archived` set (`libellus_plan restore` brings it
+  back). Each switch accepts 0 for never. Swept items are announced once in
+  that brief (at most 5 newest per kind, with count and reopen/list calls).
+  Because `libellus_brief` runs the expiry sweep, it is not marked read-only.
+  Empty `Recent decisions` and `Dead ends` headings are omitted from the brief.
 
 ### libellus_plan
 
-`{agent, ops?, outline?, parent?, replace?}`. `ops` is up to 100 operations, applied
-in order:
+`{agent, ops?, outline?, parent?, replace?, restore?}`. `ops` is up to 100
+operations, applied in order. `restore` stands alone and brings one archived
+project folder back onto the live board (clearing `archived`, reopening a
+closed project as `todo`, and refusing if any task id clashes with the live
+board):
 
 ```json
 {"add": {"title": "Write docs", "id": "docs", "parent": "rel", "owner": "sub-2", "status": "todo"}}
@@ -903,6 +955,9 @@ other value means the default):
 | `LIBELLUS_DOING_DAYS` | 3 | A `doing` task unchanged for this long is marked `stale` |
 | `LIBELLUS_PROJECT_DAYS` | 3 | A project with no change in it for this long is shown as possibly stale, not as work |
 | `LIBELLUS_QUESTION_DAYS` | 3 | An open question not asked or kept for this long is listed under "Old questions": answer, drop or keep |
+| `LIBELLUS_EXPIRE_DAYS` | 7 | An open question not answered or kept for this long closes as expired, unanswered (0 = never) |
+| `LIBELLUS_STALL_DAYS` | 7 | A `doing` task with no change for this long moves to `blocked`, marked stalled (0 = never) |
+| `LIBELLUS_ARCHIVE_DAYS` | 7 | An open project with no change for this long moves to `board/archive/` (0 = never) |
 | `LIBELLUS_SPEND_HOURS` | 2 (hours) | The brief's `Spend:` line names an agent to refresh only when its newest context entry is this recent, with its age; no line when none is |
 
 ## 8. Protocol behaviour

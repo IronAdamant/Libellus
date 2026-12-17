@@ -1,17 +1,16 @@
-//! Validated `FailureCapsule` frontmatter for `kind: dead-end` notes
-//! (Section 2 Contract 4, `IDEA-08` & `PA-04`).
+//! Validated `FailureCapsule` frontmatter for `kind: dead-end` notes.
 //!
 //! Legacy `dead-end` notes without capsule fields stay valid and unchanged.
 //! When any capsule field is present on a `dead-end` note, all 4 required
 //! routing/attribution fields (`attempt`, `failure_class`, `next_role`,
-//! `brief_attribution_checked: true`) are strictly validated, optional
-//! diagnostic fields are length- and line-checked, and the serialized block
-//! is guaranteed to fit within the 12-line capsule cap.
+//! `brief_attribution_checked: true`) are strictly validated and optional
+//! diagnostic fields are length- and line-checked. Each of the 10 fields
+//! renders on a single line (at most 12 lines including `---` delimiters).
 
 use crate::fsx;
 use crate::json::Value;
 
-/// Exact 5-way failure taxonomy (`PA-04`).
+/// 5-way failure taxonomy.
 pub const FAILURE_CLASSES: &[&str] = &[
     "deterministic_regression",
     "intermittent_flake",
@@ -20,13 +19,13 @@ pub const FAILURE_CLASSES: &[&str] = &[
     "harness_or_fixture_defect",
 ];
 
-/// Exact 5-role deterministic routing enum (`PA-04`).
+/// 5-role routing enum.
 pub const NEXT_ROLES: &[&str] = &["builder", "runner", "debugger", "coordinator", "human"];
 
 pub const MAX_COMMAND_CHARS: usize = 240;
 pub const MAX_ERROR_CHARS: usize = 200;
 pub const MAX_FACT_CHARS: usize = 240;
-/// Hard cap on serialized capsule lines including opening/closing `---` delimiters.
+/// Maximum serialized capsule lines (10 single-line fields + 2 `---` delimiters).
 pub const MAX_CAPSULE_LINES: usize = 12;
 
 /// All frontmatter keys belonging to a `FailureCapsule`, in canonical output order.
@@ -59,19 +58,7 @@ pub struct FailureCapsule {
 }
 
 impl FailureCapsule {
-    /// Deterministic default next role for each failure class (`PA-04`).
-    pub fn default_next_role(failure_class: &str) -> Option<&'static str> {
-        match failure_class {
-            "deterministic_regression" => Some("builder"),
-            "intermittent_flake" => Some("runner"),
-            "mutation_survivor" => Some("builder"),
-            "slo_regression" => Some("debugger"),
-            "harness_or_fixture_defect" => Some("coordinator"),
-            _ => None,
-        }
-    }
-
-    /// Strictly validate every field and the serialized 12-line cap.
+    /// Strictly validate every field.
     pub fn validate(&self) -> Result<(), String> {
         validate_attempt(&self.attempt)?;
         if !FAILURE_CLASSES.contains(&self.failure_class.as_str()) {
@@ -90,8 +77,7 @@ impl FailureCapsule {
         }
         if !self.brief_attribution_checked {
             return Err(
-                "brief_attribution_checked must be true before recording a failure capsule (PA-04)"
-                    .into(),
+                "brief_attribution_checked must be true before recording a failure capsule".into(),
             );
         }
         if let Some(cmd) = &self.failing_command {
@@ -112,13 +98,7 @@ impl FailureCapsule {
         for path in &self.target_scope {
             validate_scope_path(path)?;
         }
-        let lines = self.frontmatter_lines();
-        if lines.len() + 2 > MAX_CAPSULE_LINES {
-            return Err(format!(
-                "failure capsule exceeds the {MAX_CAPSULE_LINES}-line cap ({} lines)",
-                lines.len() + 2
-            ));
-        }
+        debug_assert!(self.frontmatter_lines().len() + 2 <= MAX_CAPSULE_LINES);
         Ok(())
     }
 
@@ -451,17 +431,15 @@ mod tests {
         assert_eq!(c.frontmatter_lines().len() + 2, 12);
         let parsed = FailureCapsule::from_json(&c.to_value()).unwrap();
         assert_eq!(parsed, c);
-        assert_eq!(
-            FailureCapsule::default_next_role("harness_or_fixture_defect"),
-            Some("coordinator")
-        );
     }
 
     #[test]
     fn rejects_invalid_capsule_fields() {
         let mut c = valid_capsule();
         c.brief_attribution_checked = false;
-        assert!(c.validate().unwrap_err().contains("PA-04"));
+        let err = c.validate().unwrap_err();
+        assert!(err.contains("brief_attribution_checked"), "{err}");
+        assert!(!err.contains("PA-04"), "{err}");
 
         let mut c = valid_capsule();
         c.attempt = "gen-0".into();

@@ -36,7 +36,7 @@ Think of Libellus like giving every AI assistant **a pocket notebook, an expense
 
 ## Technical Reference
 
-> **AI coding agents:** Read [AGENTS.md](AGENTS.md) first for the single-file repository guide, module map, hard invariants, Section 2 schemas, MCP byte budgets, and exact build/test commands. To teach agents in your own project how to use Libellus, see [AGENTS.snippet.md](AGENTS.snippet.md).
+> **AI coding agents:** Read [AGENTS.md](AGENTS.md) first for the single-file repository guide, module map, hard invariants, schemas, MCP byte budgets, and exact build/test commands. To teach agents in your own project how to use Libellus, see [AGENTS.snippet.md](AGENTS.snippet.md).
 
 ### Architecture & Zero-Dependency Guarantee
 
@@ -48,30 +48,33 @@ It ships two binaries over the same `.libellus/` file store:
 
 Complete file formats and wire contracts are specified in [SPEC.md](SPEC.md).
 
-### What's New in `v1.10.0` (Section 2 Evolution)
+### Recent Additions
 
-1. **Opt-in ablation & quality telemetry (`2.10.1`, `IDEA-16`):**
-   - Stores task outcomes in `.libellus/outcomes.jsonl` (strictly opt-in; reads never create `.libellus/` or `outcomes.jsonl` per `#153`; caps: `16 MiB` file, `64 KiB` line).
-   - CLI: `libellus outcome` (flags or `--stdin`) appends under `Locked::Outcomes`; `libellus ablation [--risk_tier R0|R1|R2] [--json]` computes reports. MCP: `libellus_ledger` with `ablation: true`.
-   - Computes all 5 `IDEA-16` KPIs:
+1. **Expiry by default:**
+   - Unanswered open questions close as "expired, unanswered" after `LIBELLUS_EXPIRE_DAYS` (default `7`; `0` = never), are announced once in the next brief (at most 5 newest plus count and reopen/list calls), and reopen with `libellus_resolve keep=["<id>"]`.
+   - `doing` tasks unchanged for `LIBELLUS_STALL_DAYS` (default `7`; `0` = never) move to `blocked` marked stalled (never deleted); open projects unchanged for `LIBELLUS_ARCHIVE_DAYS` (default `7`; `0` = never) archive to `board/archive/` and restore with `libellus_plan restore="<folder>"`.
+2. **Opt-in quality outcomes & KPI report:**
+   - Stores task outcomes in `.libellus/outcomes.jsonl` (opt-in; reads never create `.libellus/` or `outcomes.jsonl`; caps: `16 MiB` file, `64 KiB` line), keyed by `task_id` so repeats are never double-counted.
+   - CLI: `libellus outcome` (flags or `--stdin`) appends under `Locked::Outcomes`; `libellus ablation [--risk_tier R0|R1|R2] [--json]` prints a compact text summary by default or JSON with `--json`. MCP: `libellus_ledger` with `outcome: {...}` records an outcome, and `ablation: true` returns the KPI report.
+   - Computes 5 aggregate quality KPIs (there are no A/B arms):
      1. First-Pass Yield (`gen1_pass_rate`)
      2. Clean-Slate Reset Lift (`gen2_pass_rate` on Gen-1 failures)
      3. Mechanical Capture Ratio (`mechanical_capture_ratio`)
      4. Critic Precision (`critic_precision`, with `< 0.80` alert threshold)
-     5. `prefill_to_decode_ratio` grouped by `risk_tier` (`R0`/`R1`/`R2`), cross-referencing `.libellus/agents/*/ledger.jsonl` when per-outcome token counts are omitted
+     5. `prefill_to_decode_ratio` grouped by `risk_tier` (`R0`/`R1`/`R2`), cross-referencing `.libellus/agents/*/ledger.jsonl` when per-outcome token counts are omitted (unreadable ledgers are reported in `warnings`)
    - Includes a 30-task zero-catch pruning report flagging playbooks and lenses that caught zero defects across the window.
-2. **Durable Git-tracked docs promotion (`2.10.2`, `IDEA-15`):**
-   - `libellus promote --target docs` / `libellus_promote` with `target: "docs"` exports ratified (`resolved`, non-superseded) `decision` notes to `<project>/docs/decisions/<slug>.md` and `dead-end` invariants to `<project>/docs/invariants.md`. Repeat calls are idempotent and write no duplicate entries. Default target remains `"relatum"` (with `scope`).
-3. **Validated `FailureCapsule` frontmatter on `kind: dead-end` (`Contract 4`, `IDEA-08`, `PA-04`):**
+3. **Durable Git-tracked docs promotion:**
+   - `libellus promote --target docs` / `libellus_promote` with `target: "docs"` exports ratified (`resolved`, non-superseded) `decision` notes to `<project>/docs/decisions/<slug>.md` and `dead-end` invariants to `<project>/docs/invariants.md`. Repeat calls are idempotent and write no duplicate entries. Default target remains `"relatum"` (with `scope`). Targets are exclusive: a note promotes to Relatum or docs, not both.
+4. **Validated `FailureCapsule` frontmatter on `kind: dead-end`:**
    - Legacy `dead-end` notes remain valid unchanged.
-   - Structured capsules (`--capsule JSON`, `--capsule-file PATH`, or `capsule` in MCP `libellus_note`) validate 4 required fields (`attempt`, `failure_class`, `next_role`, `brief_attribution_checked: true`), optional diagnostic fields (`failing_command`, `error_signature`, `causal_fact`, `forbidden_dead_end`, `guardrail`, `target_scope`), and a hard 12-line serialised cap.
+   - Structured capsules (`--capsule JSON`, `--capsule-file PATH`, or `capsule` in MCP `libellus_note`) validate 4 required fields (`attempt`, `failure_class`, `next_role`, `brief_attribution_checked: true`) and up to 6 optional single-line diagnostic fields (`failing_command`, `error_signature`, `causal_fact`, `forbidden_dead_end`, `guardrail`, `target_scope`) — at most 10 fields (12 lines including `---` delimiters).
    - 5-way failure taxonomy (`deterministic_regression`, `intermittent_flake`, `mutation_survivor`, `slo_regression`, `harness_or_fixture_defect`) mapped to 5 roles (`builder`, `runner`, `debugger`, `coordinator`, `human`).
-4. **Typed board edges (`#158`) & owner-matched claim leases (`#159`):**
-   - Five typed directed board edges (`blocks`, `validates`, `discovered-from`, `root-cause`, `supersedes`) written as `<kind>:<task-id>` in `edges` (or typed `waits_on`), with self-edge refusal and cycle detection.
-   - `if_assignee` compare-and-swap guard on `plan` `set` operations prevents concurrent sub-agents from overwriting another agent's claimed task.
-5. **Ring-1 read-only sandbox fallback:**
-   - `FileLock::acquire_or_readonly` falls back cleanly to lockless reads when the OS denies opening or locking a lockfile with `PermissionDenied` or `ReadOnlyFilesystem`, enabling read-only `ledger::load_report` inside Ring-1 sandboxes while still rejecting symlinks and active lock contention.
-6. **Antigravity (AGY) hook support:**
+5. **Typed board edges & `if_assignee` compare-and-swap:**
+   - Five typed directed board edges (`blocks`, `validates`, `discovered-from`, `root-cause`, `supersedes`) written as `<kind>:<task-id>` in `edges` (or exact typed `waits_on`). `discovered-from` is provenance, not a dependency. Cycles, dangling edges, or malformed edges already on disk are reported as warnings without locking the board; only new cycles are refused.
+   - `if_assignee` compare-and-swap check (no expiry) on `plan` `set` operations prevents concurrent sub-agents from overwriting another agent's owned task.
+6. **Read-only sandbox fallback:**
+   - `FileLock::acquire_or_readonly` falls back cleanly to lockless reads when the OS denies opening or locking a lockfile with `PermissionDenied` or `ReadOnlyFilesystem`, enabling read-only `ledger::load_report` inside read-only sandboxes while still rejecting symlinks and active lock contention.
+7. **Antigravity (AGY) hook support:**
    - `libellus hook --agent NAME --host agy` prints `.agents/hooks.json` / `~/.gemini/config/hooks.json` setup, and `libellus hook-run session-start --agent NAME --host agy` emits `{"injectSteps": [...]}`.
 
 ### Install
@@ -115,7 +118,7 @@ libellus note --agent main --notes-file notes.json
 libellus note --agent main --kind dead-end --summary "Global middleware breaks streaming" \
   --capsule '{"attempt":"1","failure_class":"deterministic_regression","next_role":"builder","brief_attribution_checked":true}'
 
-# Shared board: outline, typed edges, if_assignee claim lease, replace
+# Shared board: outline, typed edges, if_assignee compare-and-swap, replace
 libellus plan --agent main --outline-file plan.md
 libellus plan --agent main --ops '[{"add":{"title":"Retry tests","edges":["validates:retry-post"]}},{"set":{"id":"home-page","if_assignee":"main","status":"done"}}]'
 libellus board --agent main
@@ -211,7 +214,7 @@ Or via `npx`: `"command": "npx", "args": ["-y", "@iron_adamant/libellus", "mcp"]
 | `libellus_doctor` | `core` | Diagnose setup and verify notes, ledgers, and board (`fix` clears stale temps / 1.3 locks) |
 | `libellus_promote` | `core` | Promote note to Relatum (`target: "relatum"`, default) or repo docs (`target: "docs"`) |
 | `libellus_spend` | `ledger` | Record step tokens/cost or usage meter reading (`limit`/`percent`); 32 MiB cap |
-| `libellus_ledger` | `ledger` | Spend totals, context warnings, limit projections, `archive: true`, or `ablation: true` KPIs |
+| `libellus_ledger` | `ledger` | Spend totals, context warnings, limit projections, `archive: true`, `ablation: true` KPIs, or record `outcome` |
 | `libellus_plan` | `board` | Atomic board mutations: up to 100 `ops` (`edges`, `if_assignee`), `outline`, or `replace` |
 | `libellus_board` | `board` | Render board tree with counts, filterable by `owner` or `project` |
 
@@ -239,7 +242,7 @@ libellus: disable ledger
 
 - **Damage is an error:** Damaged notes or ledgers fail naming the file; never reset or silently treated as empty.
 - **Strict path confinement:** Validated lowercase slugs (rejecting Windows device names like `con`/`nul`), no path escapes, symlink refusal on `.libellus`, `.swarmnotes`, `notes/`, `archive/`, and docs promotion paths.
-- **OS file locks & atomic writes:** Atomic temp-file rename (`fsx::write_atomic`) paired with OS locks (`flock` on Unix, `LockFileEx` on Windows) in `.libellus/locks/` released immediately by the kernel on exit/crash; Ring-1 read-only fallback for ledger inspection; `doctor` warns on NFS/SMB.
+- **OS file locks & atomic writes:** Atomic temp-file rename (`fsx::write_atomic`) paired with OS locks (`flock` on Unix, `LockFileEx` on Windows) in `.libellus/locks/` released immediately by the kernel on exit/crash; read-only sandbox fallback for ledger inspection; `doctor` warns on NFS/SMB.
 - **Strict JSON-RPC server:** Invalid JSON, oversized frames, unknown methods/args return errors and keep running; panics are caught and reported.
 
 ### Performance
@@ -261,7 +264,7 @@ Settings: `LIBELLUS_CONTEXT_WARN` (`350000`), `LIBELLUS_PAUSE_AT` (`80`), `LIBEL
 
 ### Upgrading
 
-- **1.10.0:** Reads 1.9 and earlier stores unchanged. Additive features (`outcomes.jsonl`, `FailureCapsule` keys on `dead-end`, typed `edges` on board tasks, `docs` promote target, AGY hooks, Ring-1 lock fallback) do not alter existing files until used; `1.7`+ readers preserve any new frontmatter keys verbatim.
+- **1.10.0:** Reads 1.9 and earlier stores unchanged. Additive features (`outcomes.jsonl`, `FailureCapsule` keys on `dead-end`, typed `edges` on board tasks, `docs` promote target, AGY hooks, read-only lock fallback) do not alter existing files until used; `1.7`+ readers preserve any new frontmatter keys verbatim.
 - **1.9.0:** Single `context` state slot (retires older states; `LIBELLUS_STATE_DAYS` = `3`), `supersedes`, `lane`, `renewed`, `plan replace`, project ages, long summaries truncated into body with warning.
 - **1.8.0:** Partial-refusal batches for `note`/`resolve` (good items land, `refused` lists bad items).
 - **1.7.0:** Unknown frontmatter keys preserved verbatim on notes and board tasks (lint warning only).
