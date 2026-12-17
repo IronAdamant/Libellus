@@ -170,7 +170,13 @@ fn check_board(
             return (0, 0);
         }
     };
-    problems.extend(live.warnings.iter().cloned());
+    for w in &live.warnings {
+        if w.contains("not on the live board (archived or removed)") {
+            warnings.push(w.clone());
+        } else {
+            problems.push(w.clone());
+        }
+    }
     let mut ids: Vec<&String> = live.tasks.keys().collect();
     ids.sort();
     for id in ids {

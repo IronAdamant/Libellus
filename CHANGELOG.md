@@ -33,7 +33,7 @@
   `"" clears`, `"Required without notes"` / `"Required without items"`),
   described every top-level parameter plus `edges`, `if_assignee`, and all 10
   `capsule` fields, and removed private labels from errors, help, and docs
-  while keeping `tools/list` under its 9,900-byte budget (9,537 bytes).
+  while keeping `tools/list` under its 9,900-byte budget (9,567 bytes).
 - **Docs promote marker matching.** `libellus promote --target docs` now
   matches `<!-- libellus:source=... -->` only as a standalone line outside
   fenced code blocks rather than with substring `contains`, preventing a

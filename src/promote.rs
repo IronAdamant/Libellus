@@ -180,28 +180,36 @@ fn doc_slug(id: &str) -> String {
     }
 }
 
-/// True when `marker` appears as a standalone line outside fenced code blocks.
-/// Matching with plain `str::contains` is fooled when another promoted note
-/// quotes the marker inside a code block or paragraph.
+/// True when `marker` appears as a standalone line outside CommonMark fenced
+/// code blocks (<=3 leading spaces, 3+ `` ` `` or `~`; backtick info strings
+/// cannot contain `` ` ``, so inline spans like `` ```code``` `` never open a
+/// fence). Matching with plain `str::contains` is fooled when another promoted
+/// note quotes the marker inside a code block or paragraph.
 fn has_source_marker(text: &str, marker: &str) -> bool {
     let mut fence: Option<(u8, usize)> = None;
     for raw in text.lines() {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
-        let trimmed = line.trim_start();
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        let rest = &line[indent..];
         if let Some((ch, len)) = fence {
-            let count = trimmed.bytes().take_while(|&b| b == ch).count();
-            if count >= len && trimmed[count..].trim().is_empty() {
-                fence = None;
+            if indent <= 3 {
+                let count = rest.bytes().take_while(|&b| b == ch).count();
+                if count >= len && rest[count..].bytes().all(|b| b == b' ' || b == b'\t') {
+                    fence = None;
+                }
             }
             continue;
         }
-        let first = trimmed.as_bytes().first().copied();
-        if matches!(first, Some(b'`' | b'~')) {
-            let ch = first.unwrap();
-            let count = trimmed.bytes().take_while(|&b| b == ch).count();
-            if count >= 3 {
-                fence = Some((ch, count));
-                continue;
+        if indent <= 3 {
+            let first = rest.as_bytes().first().copied();
+            if matches!(first, Some(b'`' | b'~')) {
+                let ch = first.unwrap();
+                let count = rest.bytes().take_while(|&b| b == ch).count();
+                let info = &rest[count..];
+                if count >= 3 && (ch == b'~' || !info.contains('`')) {
+                    fence = Some((ch, count));
+                    continue;
+                }
             }
         }
         if line == marker {

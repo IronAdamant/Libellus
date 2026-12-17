@@ -378,30 +378,35 @@ impl Task {
         if let Some(w) = &waits_on {
             note::validate_outcome(w).map_err(|e| e.replacen("outcome", "waits_on", 1))?;
         }
-        let raw_edges = match get("edges") {
-            None => Vec::new(),
-            Some(v) => v
-                .strip_prefix('[')
-                .and_then(|r| r.strip_suffix(']'))
-                .ok_or("edges must be written as [kind:task-id, ...]")?
-                .split(',')
-                .map(str::trim)
-                .filter(|x| !x.is_empty())
-                .map(String::from)
-                .collect(),
-        };
-        // An edge that does not parse is kept and reported, never a reason
-        // the whole board cannot load.
+        // An edge line that is missing brackets or has entries that do not
+        // parse is kept and reported, never a reason the whole board cannot load.
         let mut edges = Vec::new();
         let mut bad_edges = Vec::new();
-        for raw in raw_edges {
-            match Edge::parse(&raw) {
-                Ok(e) if e.target != id => {
-                    if !edges.contains(&e) {
-                        edges.push(e);
+        if let Some(v) = get("edges") {
+            match v.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+                Some(inner) => {
+                    for raw in inner
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                        .map(String::from)
+                    {
+                        match Edge::parse(&raw) {
+                            Ok(e) if e.target != id => {
+                                if !edges.contains(&e) {
+                                    edges.push(e);
+                                }
+                            }
+                            _ => bad_edges.push(raw),
+                        }
                     }
                 }
-                _ => bad_edges.push(raw),
+                None => {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        bad_edges.push(trimmed.to_string());
+                    }
+                }
             }
         }
         let outcome = get("outcome").filter(|v| !v.is_empty());
@@ -639,15 +644,33 @@ impl Board {
                     fsx::clip(bad, 60)
                 ));
             }
-            let dangling: Vec<String> = t
+            let mut dangling: Vec<String> = t
                 .edges
                 .iter()
                 .filter(|e| orders_work(&e.kind) && !self.tasks.contains_key(&e.target))
                 .map(Edge::format)
                 .collect();
+            if let Some(w) = &t.waits_on {
+                if w == id {
+                    out.push(format!(
+                        "board task \"{id}\" has waits_on naming itself; it is ignored. Clear it with libellus_plan set waits_on \"\" on \"{id}\"."
+                    ));
+                } else if let Some(e) = parse_typed_waits_on(w) {
+                    if e.target == *id {
+                        out.push(format!(
+                            "board task \"{id}\" has waits_on \"{w}\" naming itself; it is ignored. Clear it with libellus_plan set waits_on \"\" on \"{id}\"."
+                        ));
+                    } else if orders_work(&e.kind) && !self.tasks.contains_key(&e.target) {
+                        let f = e.format();
+                        if !dangling.contains(&f) {
+                            dangling.push(f);
+                        }
+                    }
+                }
+            }
             if !dangling.is_empty() {
                 out.push(format!(
-                    "board task \"{id}\" has edges naming tasks not on the live board (archived or removed): {}. They are ignored; drop them with libellus_plan set edges on \"{id}\".",
+                    "board task \"{id}\" has edges naming tasks not on the live board (archived or removed): {}. They are ignored; drop them with libellus_plan set edges (or waits_on \"\") on \"{id}\".",
                     dangling.join(", ")
                 ));
             }
@@ -992,18 +1015,29 @@ pub fn restore_project(
         moved.push(id.clone());
     }
     let _ = fs::remove_dir(&from_dir);
-    let mut t = arch.tasks[&root].clone();
-    t.archived = None;
-    if !is_open(&t.status) {
-        t.status = "todo".to_string();
-        t.closed = None;
-        t.closed_by = None;
+    // Refresh the project root and every open child so restoring a stale
+    // project does not immediately re-stall its `doing` children on the next brief.
+    for (id, orig) in &arch.tasks {
+        let is_root = id == &root;
+        if !is_root && !is_open(&orig.status) {
+            continue;
+        }
+        let mut t = orig.clone();
+        if is_root {
+            t.archived = None;
+            if !is_open(&t.status) {
+                t.status = "todo".to_string();
+                t.closed = None;
+                t.closed_by = None;
+            }
+        }
+        t.stalled = None;
+        t.updated = now.to_string();
+        t.updated_by = agent.to_string();
+        let path = task_path(&dir, id)?;
+        fsx::write_atomic(&path, t.render().as_bytes(), true)
+            .map_err(|e| format!("restored \"{name}\" but could not update \"{id}\": {e}"))?;
     }
-    t.updated = now.to_string();
-    t.updated_by = agent.to_string();
-    let path = task_path(&dir, &root)?;
-    fsx::write_atomic(&path, t.render().as_bytes(), true)
-        .map_err(|e| format!("restored \"{name}\" but could not clear its mark: {e}"))?;
     moved.sort();
     Ok((root, moved))
 }

@@ -20,8 +20,9 @@
 //! counted apart and put back to their author: answer, drop or keep. Open
 //! questions that look alike fold into one line, and an open question that
 //! a newer decision looks like it answers is listed under "Looks answered"
-//! with the ready `libellus_resolve` call. All are suggestions: the brief
-//! never writes.
+//! with the ready `libellus_resolve` call. Similarity and "Looks answered"
+//! are suggestions only; the brief writes only when default expiry sweeps
+//! stale questions, stalled tasks, or idle projects (`crate::expire`).
 
 use crate::age::{self, Settings};
 use crate::json::Value;
@@ -934,8 +935,9 @@ fn expired_section(
     }
     if !sw.stalled.is_empty() {
         let n = sw.stalled.len();
-        let list: Vec<String> = sw
-            .stalled
+        let mut newest: Vec<_> = sw.stalled.iter().collect();
+        newest.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+        let list: Vec<String> = newest
             .iter()
             .take(EXPIRED_SHOWN)
             .map(|(id, title, owner, at)| format!("{id} @{owner}: {title} ({})", age::of(at, now)))
@@ -946,17 +948,23 @@ fn expired_section(
             String::new()
         };
         t.push_str(&format!(
-            "- {n} doing {} with no change for {}d moved to blocked, stalled: {}{more}.\n  Still doing? libellus_plan ops=[{{\"set\":{{\"id\":\"{}\",\"status\":\"doing\"}}}}]\n",
+            "- {n} doing {} with no change for {}d moved to blocked, stalled{}: {}{more}.\n  Still doing? libellus_plan ops=[{{\"set\":{{\"id\":\"{}\",\"status\":\"doing\"}}}}]\n",
             if n == 1 { "task" } else { "tasks" },
             settings.stall_days,
+            if n > EXPIRED_SHOWN {
+                format!(" (newest {EXPIRED_SHOWN})")
+            } else {
+                String::new()
+            },
             list.join("; "),
-            sw.stalled[0].0
+            newest[0].0
         ));
     }
     if !sw.archived.is_empty() {
         let n = sw.archived.len();
-        let list: Vec<String> = sw
-            .archived
+        let mut newest: Vec<_> = sw.archived.iter().collect();
+        newest.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+        let list: Vec<String> = newest
             .iter()
             .take(EXPIRED_SHOWN)
             .map(|(id, folder, title, at)| {
@@ -977,11 +985,16 @@ fn expired_section(
             String::new()
         };
         t.push_str(&format!(
-            "- {n} open {} with no change for {}d archived: {}{more}.\n  Restore: libellus_plan restore={}\n",
+            "- {n} open {} with no change for {}d archived{}: {}{more}.\n  Restore: libellus_plan restore={}\n",
             if n == 1 { "project" } else { "projects" },
             settings.archive_days,
+            if n > EXPIRED_SHOWN {
+                format!(" (newest {EXPIRED_SHOWN})")
+            } else {
+                String::new()
+            },
             list.join("; "),
-            sw.archived[0].1
+            newest[0].1
         ));
     }
     t

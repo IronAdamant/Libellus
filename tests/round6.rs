@@ -706,3 +706,188 @@ fn outcomes_deduplicate_work_over_mcp_and_ablation_text_vs_json() {
     assert!(text.contains("warning:"), "{text}");
     assert!(!text.trim_start().starts_with('{'), "{text}");
 }
+
+#[test]
+fn docs_promote_handles_inline_triple_backticks_and_4space_indent() {
+    let dir = project("r6-promote-fences");
+    init(&dir);
+    let body = "Inline span: ```inline_code``` here.\n\n    ```\n    indented code\n\n~~~text\n<!-- libellus:source=libellus:main/after-ticks -->\n~~~\n";
+    ok(
+        &dir,
+        &[
+            "note",
+            "--kind",
+            "dead-end",
+            "--id",
+            "tricky",
+            "--summary",
+            "Tricky markdown note",
+            "--body",
+            body,
+        ],
+    );
+    ok(
+        &dir,
+        &[
+            "note",
+            "--kind",
+            "dead-end",
+            "--id",
+            "after-ticks",
+            "--summary",
+            "After ticks invariant",
+        ],
+    );
+    ok(&dir, &["promote", "--id", "tricky", "--target", "docs"]);
+    let r1 = parsed(&ok(
+        &dir,
+        &["promote", "--id", "after-ticks", "--target", "docs"],
+    ));
+    assert_eq!(
+        r1.get("unchanged").and_then(Value::as_bool),
+        Some(false),
+        "{r1:?}"
+    );
+    let r2 = parsed(&ok(
+        &dir,
+        &["promote", "--id", "after-ticks", "--target", "docs"],
+    ));
+    assert_eq!(
+        r2.get("unchanged").and_then(Value::as_bool),
+        Some(true),
+        "{r2:?}"
+    );
+    let inv = fs::read_to_string(dir.join("docs/invariants.md")).unwrap();
+    assert_eq!(inv.matches("## After ticks invariant").count(), 1, "{inv}");
+}
+
+#[test]
+fn unbracketed_edges_and_waits_on_dangling_or_self_warn_without_lockout() {
+    let dir = project("r6-waits-on-warn");
+    init(&dir);
+    hand_task(&dir, "a", "edges: blocks:b\n");
+    hand_task(&dir, "b", "waits_on: blocks:ghost\n");
+    hand_task(&dir, "c", "waits_on: blocks:c\n");
+    hand_task(&dir, "d", "waits_on: d\n");
+
+    let board = parsed(&ok(&dir, &["board"]));
+    let warnings = format!("{:?}", board.get("warnings"));
+    assert!(warnings.contains("board task \\\"a\\\""), "{warnings}");
+    assert!(
+        warnings.contains("board task \\\"b\\\"") && warnings.contains("blocks:ghost"),
+        "{warnings}"
+    );
+    assert!(
+        warnings.contains("board task \\\"c\\\"") && warnings.contains("naming itself"),
+        "{warnings}"
+    );
+    assert!(
+        warnings.contains("board task \\\"d\\\"") && warnings.contains("naming itself"),
+        "{warnings}"
+    );
+
+    // Clearing via MCP libellus_plan works and leaves zero warnings.
+    let mcp = talk_env(
+        &dir,
+        call(
+            "libellus_plan",
+            r#"{"agent":"main","ops":[{"set":{"id":"a","edges":[]}},{"set":{"id":"b","waits_on":""}},{"set":{"id":"c","waits_on":""}},{"set":{"id":"d","waits_on":""}}]}"#,
+            1,
+        )
+        .as_bytes(),
+        &[("LIBELLUS_TOOLS", "core, ledger, board")],
+    );
+    assert!(is_ok(&mcp[0]), "{}", mcp[0]);
+    let board = parsed(&ok(&dir, &["board"]));
+    assert!(board.get("warnings").is_none(), "{board:?}");
+}
+
+#[test]
+fn check_and_doctor_pass_after_normal_project_auto_archive() {
+    let dir = project("r6-check-archive");
+    init(&dir);
+    ok(
+        &dir,
+        &[
+            "plan",
+            "--ops",
+            r#"[{"add":{"title":"Fix","id":"fix"}},{"add":{"title":"Follow up","id":"fu","edges":["validates:fix"]}}]"#,
+        ],
+    );
+    ok(
+        &dir,
+        &["plan", "--ops", r#"[{"set":{"id":"fix","status":"done"}}]"#],
+    );
+    let chk = parsed(&ok(&dir, &["check"]));
+    assert_eq!(
+        chk.get("ok").and_then(Value::as_bool),
+        Some(true),
+        "{chk:?}"
+    );
+    let doc = parsed(&ok(&dir, &["doctor"]));
+    assert_eq!(
+        doc.get("ok").and_then(Value::as_bool),
+        Some(true),
+        "{doc:?}"
+    );
+}
+
+#[test]
+fn expiry_lists_newest_5_stalled_and_archived_and_restore_refreshes_children() {
+    let dir = project("r6-newest5-restore");
+    init(&dir);
+    let mut outline = String::from("- [ ] Live\n");
+    for i in 1..=8 {
+        outline.push_str(&format!("  - [~] Task {i}\n"));
+    }
+    for i in 1..=7 {
+        outline.push_str(&format!("- [ ] Proj {i}\n  - [~] Child {i}\n"));
+    }
+    ok(&dir, &["plan", "--outline", &outline]);
+    // Make task-1 oldest (15d) .. task-8 newest (8d).
+    for i in 1..=8i64 {
+        set_time(
+            &task_path(&dir, &format!("task-{i}")),
+            "updated",
+            &days_ago(16 - i),
+        );
+    }
+    // Make proj-1 oldest (14d) .. proj-7 newest (8d).
+    for i in 1..=7i64 {
+        let ts = days_ago(15 - i);
+        set_time(&task_path(&dir, &format!("proj-{i}")), "updated", &ts);
+        set_time(&task_path(&dir, &format!("child-{i}")), "updated", &ts);
+    }
+
+    let t = brief(&dir);
+    // Newest 5 stalled tasks: task-8 (8d) .. task-4 (12d); not task-1 (15d).
+    assert!(
+        t.contains("8 doing tasks with no change for 7d moved to blocked, stalled (newest 5):"),
+        "{t}"
+    );
+    assert!(
+        t.contains("task-8 @main") && t.contains("task-4 @main"),
+        "{t}"
+    );
+    assert!(!t.contains("task-1 @main"), "{t}");
+    // Newest 5 archived projects: proj-7 (8d) .. proj-3 (12d); not proj-1 (14d).
+    assert!(
+        t.contains("7 open projects with no change for 7d archived (newest 5):"),
+        "{t}"
+    );
+    assert!(
+        t.contains("proj-7: Proj 7") && t.contains("proj-3: Proj 3"),
+        "{t}"
+    );
+    assert!(!t.contains("proj-1: Proj 1"), "{t}");
+
+    // Restoring proj-1 refreshes its 14d-old `doing` child so the next brief does not stall it.
+    ok(&dir, &["plan", "--restore", "proj-1"]);
+    let t2 = brief(&dir);
+    assert!(!t2.contains("## Expired"), "{t2}");
+    let child = fs::read_to_string(task_path(&dir, "child-1")).unwrap();
+    assert!(
+        child.contains("status: doing\n") && !child.contains("stalled:"),
+        "{child}"
+    );
+}
