@@ -739,7 +739,7 @@ fn the_brief_lists_my_open_tasks_with_paths() {
         ],
         "{brief}"
     );
-    assert!(brief.find("## Board").unwrap() < brief.find("## Open questions").unwrap());
+    assert!(brief.find("## Board").unwrap() < brief.find("## Costs").unwrap());
     assert!(brief.contains("tick off a task with libellus_plan"));
     // A sub-agent sees its own tasks and the parents they belong to.
     let sub = ok(&cli(&dir, &["brief", "--agent", "sub-2"]));

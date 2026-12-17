@@ -174,7 +174,7 @@ fn errors_name_the_next_call_and_the_brief_ends_with_next() {
     let brief = cli(&dir, &["brief", "--agent", "main"]);
     let text = String::from_utf8(brief.stdout).unwrap();
     assert!(text.starts_with("# Libellus brief for main\n"), "{text}");
-    assert!(text.contains("## Open questions (0)"));
+    assert!(!text.contains("## Open questions"), "{text}");
     assert!(
         !text.contains("Next:"),
         "nothing to resolve or share: {text}"

@@ -31,8 +31,8 @@
   edges into archived projects no longer fail later `set` ops. Free-text
   `waits_on` lines from 1.9 and earlier containing a colon (such as
   `blocks: release until CI is green`) read unchanged.
-- **No empty headings in the brief.** `## Recent decisions` and `## Dead ends`
-  are omitted when there are no items under them.
+- **No empty headings in the brief.** `## Open questions`, `## Recent decisions`,
+  and `## Dead ends` are omitted when there are no items under them.
 - **Restored MCP tool descriptions within budget.** Restored cut guidance
   (`"One bad op writes nothing"`, `"A task with an open child cannot be done"`,
   `"" clears`, `"Required without notes"` / `"Required without items"`),

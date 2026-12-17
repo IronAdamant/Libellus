@@ -449,8 +449,13 @@ fn a_brief_has_no_empty_heading() {
         ],
     );
     let t = brief(&dir);
+    assert!(!t.contains("## Open questions"), "{t}");
     assert!(!t.contains("## Recent decisions"), "{t}");
     assert!(!t.contains("## Dead ends"), "{t}");
+    ok(
+        &dir,
+        &["note", "--kind", "question", "--summary", "Need TLS?"],
+    );
     ok(
         &dir,
         &["note", "--kind", "decision", "--summary", "Use port 8080"],

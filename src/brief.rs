@@ -614,16 +614,18 @@ fn compose(p: &Parts, max: usize, shrunk: bool) -> Composed {
     let old_total = v.old_open.len();
     let days = p.settings.question_days;
     let covered: usize = groups.iter().map(Vec::len).sum();
-    let count = if old_total == 0 {
-        format!("{fresh_total}")
-    } else {
-        format!("{fresh_total} fresh, {old_total} over {days}d")
-    };
-    if covered < fresh_total {
-        truncated = true;
-        text.push_str(&format!("## Open questions ({count}, showing {covered})\n"));
-    } else {
-        text.push_str(&format!("## Open questions ({count})\n"));
+    if open_total > 0 {
+        let count = if old_total == 0 {
+            format!("{fresh_total}")
+        } else {
+            format!("{fresh_total} fresh, {old_total} over {days}d")
+        };
+        if covered < fresh_total {
+            truncated = true;
+            text.push_str(&format!("## Open questions ({count}, showing {covered})\n"));
+        } else {
+            text.push_str(&format!("## Open questions ({count})\n"));
+        }
     }
     for group in groups {
         let head = group[0];

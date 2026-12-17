@@ -182,7 +182,9 @@ fn resolve_appends_once_keeps_created_and_a_second_resolve_fails() {
         call("libellus_brief", r#"{"agent":"main"}"#, 3).as_bytes(),
     );
     assert!(
-        is_ok(&brief[0]) && brief[0].contains("Open questions (0)"),
+        is_ok(&brief[0])
+            && !brief[0].contains("Open questions")
+            && brief[0].contains("\\\"open_questions_total\\\":0"),
         "{}",
         brief[0]
     );

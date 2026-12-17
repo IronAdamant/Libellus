@@ -520,7 +520,7 @@ starts at the highest `seq` on the board, and a damaged one is an error.
   back). Each switch accepts 0 for never. Swept items are announced once in
   that brief (at most 5 newest per kind, with count and reopen/list calls).
   Because `libellus_brief` runs the expiry sweep, it is not marked read-only.
-  Empty `Recent decisions` and `Dead ends` headings are omitted from the brief.
+  Empty `Open questions`, `Recent decisions`, and `Dead ends` headings are omitted from the brief.
 
 ### libellus_plan
 
