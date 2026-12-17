@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Embedded Velum core subset.** Replaced `src/sigillum_core.rs` with the
+  verbatim Velum `crypto.rs` + `stamp.rs` subset under `src/velum/` (verified
+  by `velum embed-check src/velum` and `tests/velum_copy.rs` against the
+  pinned hashes and Sigillum conformance vectors).
+
 - **Expiry by default.** Addressed a field report where unanswered questions
   and idle board items grew without bound because pruning went unused under
   load. `libellus_brief` now sweeps on run (and is no longer marked read-only):

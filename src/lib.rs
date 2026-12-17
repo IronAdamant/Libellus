@@ -30,12 +30,12 @@ pub mod promote;
 pub mod ready;
 pub mod reap;
 pub mod seq;
-pub mod sigillum_core;
 pub mod similar;
 pub mod store;
 pub mod text;
 pub mod tool;
 pub mod tools;
+pub mod velum;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

@@ -265,9 +265,10 @@ one of another scheme (`sha256:` or an unknown one), is an error naming the
 file, like any bad value. Stamps are always stored whole, never as bare hex.
 
 A note's pointer is its `ref`: `libellus:<agent>/<id>`, the pointer syntax
-of evidence. The hashing code is `src/sigillum_core.rs`, a verbatim copy of
-Sigillum's core; `tests/sigillum_copy.rs` checks that its stamp is a
-released one and runs Sigillum's conformance vectors against it.
+of evidence. The hashing and stamp code is `src/velum/` (`crypto.rs` and
+`stamp.rs`), a verbatim subset copy of Velum's core; `tests/velum_copy.rs`
+checks its pinned SHA-256 hashes and runs Sigillum's conformance vectors
+against it.
 
 ## 3. Ledger
 

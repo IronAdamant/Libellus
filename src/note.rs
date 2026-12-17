@@ -167,7 +167,7 @@ pub fn note_ref(agent: &str, id: &str) -> String {
 
 /// The `sha256-c1` stamp of text. Every `String` is UTF-8, so this cannot fail.
 pub fn c1_stamp(text: &str) -> String {
-    use crate::sigillum_core::{hash, Scheme};
+    use crate::velum::stamp::{hash, Scheme};
     match hash(text.as_bytes(), Scheme::C1) {
         Ok(s) => s.to_string(),
         Err(_) => unreachable!("a str is valid UTF-8"),
@@ -585,7 +585,7 @@ fn stamp_into(plain: &str, stamp: &str) -> String {
 /// unknown scheme is an error, never a mismatch. Returned in the canonical
 /// lowercase form.
 fn parse_stamp(v: &str) -> Result<String, String> {
-    use crate::sigillum_core::{Scheme, Stamp};
+    use crate::velum::stamp::{Scheme, Stamp};
     let s = Stamp::parse(v).map_err(|e| {
         format!(
             "stamp \"{}\" is not a Sigillum stamp: {}",

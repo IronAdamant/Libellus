@@ -26,7 +26,7 @@ Libellus is the **private per-agent notepad, token/cost/ablation ledger, and sha
 - `src/promote.rs` - Promotion to Relatum (`target: "relatum"`, default, create-only under existing `.swarmnotes/` with `source`/`source_stamp`) and durable Git-tracked docs (`target: "docs"` -> `docs/decisions/<slug>.md` for `decision`, `docs/invariants.md` for `dead-end`, idempotent, exclusive with Relatum).
 - `src/hook.rs` - Host hook snippets (`claude`, `cursor`, `agy`, `generic`) and `hook-run` (`additionalContext` for Claude Code, `injectSteps` for AGY).
 - `src/store.rs`, `src/oslock.rs`, `src/fsx.rs`, `src/seq.rs`, `src/reap.rs`, `src/check.rs`, `src/doctor.rs`, `src/ready.rs`, `src/json.rs` - Store lookup (`Store::find` read-only vs `Store::open_or_create` write), OS locks (`flock` / `LockFileEx` + `acquire_or_readonly`), atomic writes and path/slug guards, store checks, diagnostics, bounded JSON.
-- `src/sigillum_core.rs` - Verbatim unedited copy of Sigillum's core (`tests/sigillum_copy.rs` verifies stamp against `tests/sigillum/core-stamps.txt` and runs `tests/sigillum/vectors.json`).
+- `src/velum/` - Verbatim unedited subset copy of Velum's core (`crypto.rs`, `stamp.rs`; verified by `velum embed-check src/velum` and `tests/velum_copy.rs`, which also runs `tests/sigillum/vectors.json`).
 - `npm/`, `server.json` - npm wrapper + 5 platform packages and MCP Registry metadata (`tests/npm_versions.rs` enforces version lockstep).
 
 ## Hard Invariants
@@ -35,7 +35,7 @@ Libellus is the **private per-agent notepad, token/cost/ablation ledger, and sha
 2. **Rust-only runtime & never call a model:** No external runtime scripts; no model calls (agents report numbers, Libellus sums/validates).
 3. **No TODO or FIXME markers in `src/`.**
 4. **Australian spelling & plain ASCII in docs:** Use Australian spelling (`licence`, `canonicalise`, `normalise`, `serialise`) and strict plain ASCII (no em-dashes) in `README.md`, `AGENTS.md`, and `SPEC.md`.
-5. **Frozen `src/sigillum_core.rs`:** Never edit `src/sigillum_core.rs` (not even with `cargo fmt`). Verified by `tests/sigillum_copy.rs`. Every note write renders with `Note::seal` (or `render`) to emit a fresh `sha256-c1` `stamp`.
+5. **Frozen `src/velum/` core files:** Never edit `src/velum/crypto.rs` or `src/velum/stamp.rs` (not even with `cargo fmt`). Verified by `velum embed-check src/velum` and `tests/velum_copy.rs`. Every note write renders with `Note::seal` (or `render`) to emit a fresh `sha256-c1` `stamp`.
 6. **Read-side non-creation:** Read commands (`ls`, `get`, `board`, `ledger`, `ablation`, `ready`, `check`, `doctor`, and `brief` on an untouched repo) use `Store::find` and NEVER create `.libellus/`, `outcomes.jsonl`, or any lock/store file on an untouched repo. Only `init` and explicit write commands create `.libellus/`; only `outcome` creates `outcomes.jsonl`. On an existing store, `brief` writes only when default expiry closes stale items (and is not marked read-only).
 7. **Damage is an error & strict path guards:** Never treat a damaged store/ledger as empty or reset it. Never construct paths from user input without `fsx::join_id`, `fsx::join_child`, or `fsx::project_file`. Reject symlinks and Windows reserved device names (`con`, `nul`, etc.).
 8. **Atomic writes & OS file locks:** Every write uses `fsx::write_atomic` (`overwrite = false` for new notes and Relatum promotions; `overwrite = true` only on a note's own file during resolve/promote). Locks live in `.libellus/locks/` via `Store::lock(Locked::...)` (`flock` / `LockFileEx`, kernel-released on exit/crash). Never delete lock files and never add pid/age/token stale-lock heuristics. Use `FileLock::acquire_or_readonly` only for read-only sandbox fallback (`ledger::load_report`).
@@ -79,11 +79,11 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-Key test suites to keep green: `tests/surface.rs` (byte budgets), `tests/zero_deps.rs`, `tests/npm_versions.rs`, `tests/sigillum_copy.rs`, `tests/section2.rs`, `tests/oslock.rs`, `tests/compat.rs`, `tests/field_1209.rs`, `tests/field_1211.rs`, `tests/review5.rs` (checks `SPEC.md` and `README.md` exist).
+Key test suites to keep green: `tests/surface.rs` (byte budgets), `tests/zero_deps.rs`, `tests/npm_versions.rs`, `tests/velum_copy.rs`, `tests/section2.rs`, `tests/oslock.rs`, `tests/compat.rs`, `tests/field_1209.rs`, `tests/field_1211.rs`, `tests/round6.rs`, `tests/review5.rs` (checks `SPEC.md` and `README.md` exist).
 
 ## Gotchas & Safety Notes
 
 - **Do not add an `agent-tools` fence to this `AGENTS.md`:** `src/groups.rs` would parse it live when `libellus-mcp` runs in this repo!
 - **Keep `src/lib.rs` crate docs referencing `SPEC.md` and `README.md`:** Enforced by `tests/review5.rs`.
 - **Keep version in lockstep across `Cargo.toml`, `server.json`, and `npm/*/package.json`:** Enforced by `tests/npm_versions.rs`.
-- **No `README.md` / `AGENTS.md` `include_str!` in `src/`:** Only tests read `sigillum_core.rs` and conformance vectors via `include_str!`.
+- **No `README.md` / `AGENTS.md` `include_str!` in `src/`:** Only tests read conformance vectors via `include_str!`.

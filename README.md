@@ -149,7 +149,7 @@ The brief is bounded to `8 KiB` (default 5 items per section, `--max_items` up t
 - **One state slot:** Writing a `context` note retires older state notes automatically (except batches with 2+ `context` items or items tagged `from-compact`). State notes older than `LIBELLUS_STATE_DAYS` (default `3`) are not shown as current.
 - **Supersedes, lanes & renewals:** Any note can pass `--supersedes ID` to retire earlier notes; questions can carry `--lane SLUG` and close together via `resolve --lane SLUG`, or renew with `resolve --keep ID`.
 - **Staleness & likeness:** `doing` tasks unchanged for `LIBELLUS_DOING_DAYS` (`3`) show `stale`; projects idle for `LIBELLUS_PROJECT_DAYS` (`3`) show "possibly stale"; questions older than `LIBELLUS_QUESTION_DAYS` (`3`) list under "Old questions". Deterministic word-overlap flags near-duplicate open questions (`similar`) and "Looks answered" suggestions.
-- **Sigillum stamps & unknown keys:** Every note embeds a `sha256-c1` `stamp` via an unedited copy of Sigillum's `src/sigillum_core.rs` (`tests/sigillum_copy.rs`). External edits flag `"drifted": true`. Unknown frontmatter keys on notes and board tasks are preserved verbatim on rewrites (`check` warning only).
+- **Canonical stamps & unknown keys:** Every note embeds a `sha256-c1` `stamp` via a verbatim subset copy of Velum's `crypto.rs` and `stamp.rs` under `src/velum/` (`tests/velum_copy.rs`, verified by `velum embed-check`). External edits flag `"drifted": true`. Unknown frontmatter keys on notes and board tasks are preserved verbatim on rewrites (`check` warning only).
 
 #### Note Kinds & Board Rules
 
