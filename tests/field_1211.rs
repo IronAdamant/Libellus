@@ -16,6 +16,9 @@ const SETTINGS: &[&str] = &[
     "LIBELLUS_DOING_DAYS",
     "LIBELLUS_PROJECT_DAYS",
     "LIBELLUS_QUESTION_DAYS",
+    "LIBELLUS_EXPIRE_DAYS",
+    "LIBELLUS_STALL_DAYS",
+    "LIBELLUS_ARCHIVE_DAYS",
     "LIBELLUS_SPEND_HOURS",
     "LIBELLUS_CONTEXT_WARN",
 ];
@@ -677,7 +680,15 @@ fn a_store_written_by_1_8_0_opens_unchanged() {
             "{id}"
         );
     }
-    let brief = ok(&dir, &["brief"]);
+    let brief = ok_env(
+        &dir,
+        &["brief"],
+        &[
+            ("LIBELLUS_EXPIRE_DAYS", "0"),
+            ("LIBELLUS_STALL_DAYS", "0"),
+            ("LIBELLUS_ARCHIVE_DAYS", "0"),
+        ],
+    );
     assert!(
         brief.starts_with("# Libellus brief for main\n\n## Current state\n"),
         "{brief}"

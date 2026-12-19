@@ -240,7 +240,7 @@ impl Row {
         samples.sort_unstable();
         let n = samples.len();
         let median = samples[n / 2];
-        let rank = (n * 95 + 99) / 100;
+        let rank = (n * 95).div_ceil(100);
         let p95 = samples[rank.saturating_sub(1)];
         Row {
             name: name.to_string(),
