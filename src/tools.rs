@@ -1,5 +1,6 @@
 //! The tool table: what an agent can do, over MCP or the CLI.
 
+use crate::compact_out;
 use crate::json::Value;
 use crate::note::{self, Note};
 use crate::promote;
@@ -11,7 +12,12 @@ pub const GROUPS: &[&str] = &["core", "ledger", "board"];
 /// Tools that write nothing but their own rebuildable cache. The ledger and
 /// doctor tools can write (archive, fix), and the brief closes what expired
 /// (`expire`), so they are not listed.
-pub const READ_ONLY: &[&str] = &["libellus_get", "libellus_ls", "libellus_board"];
+pub const READ_ONLY: &[&str] = &[
+    "libellus_get",
+    "libellus_ls",
+    "libellus_board",
+    "libellus_capsule_inoculation",
+];
 
 /// An optional parameter. `doc` is empty for a batch item's fields.
 const fn opt(name: &'static str, kind: Kind, doc: &'static str) -> Param {
@@ -55,6 +61,11 @@ const AGENT: Param = req("agent", Kind::Str, "Agent.");
 
 const NOTE_ID: Param = req("id", Kind::Str, "Note id.");
 
+const PROJECT_ROOT: Param = opt("project_root", Kind::Str, "Repo root.");
+const ALLOW_HOME_ROOT: Param = opt("allow_home_root", Kind::Bool, "Allow $HOME.");
+const VERBOSE: Param = opt("verbose", Kind::Bool, "Full output.");
+const MAX_BYTES: Param = opt("max_bytes", Kind::UInt, "Byte cap.");
+
 pub static TOOLS: &[Tool] = &[
     Tool {
         name: "libellus_note",
@@ -81,6 +92,8 @@ pub static TOOLS: &[Tool] = &[
             opt("lane", Kind::Str, "Lane."),
             opt("supersedes", Kind::StrList, "Retired ids."),
             opt("capsule", Kind::Object(CAPSULE_FIELDS), "Dead-end capsule."),
+            PROJECT_ROOT,
+            ALLOW_HOME_ROOT,
         ],
         run: crate::note_cmd::add,
     },
@@ -88,7 +101,7 @@ pub static TOOLS: &[Tool] = &[
         name: "libellus_get",
         group: "core",
         description: "Read one note by id; flags external edits as drifted.",
-        params: &[AGENT, NOTE_ID],
+        params: &[AGENT, NOTE_ID, PROJECT_ROOT, ALLOW_HOME_ROOT],
         run: note_get,
     },
     Tool {
@@ -107,6 +120,8 @@ pub static TOOLS: &[Tool] = &[
             opt("supersede", Kind::Bool, "Mark replaced."),
             opt("lane", Kind::Str, "Close lane."),
             opt("keep", Kind::StrList, "Renew/reopen questions."),
+            PROJECT_ROOT,
+            ALLOW_HOME_ROOT,
         ],
         run: crate::note_cmd::resolve,
     },
@@ -123,6 +138,10 @@ pub static TOOLS: &[Tool] = &[
             opt("before_id", Kind::Str, "Cursor."),
             opt("bodies", Kind::Bool, "Include bodies."),
             opt("expired", Kind::Bool, "Expired only."),
+            PROJECT_ROOT,
+            ALLOW_HOME_ROOT,
+            VERBOSE,
+            MAX_BYTES,
         ],
         run: note_ls,
     },
@@ -130,7 +149,14 @@ pub static TOOLS: &[Tool] = &[
         name: "libellus_brief",
         group: "core",
         description: "Session-start/compaction brief: state, board, questions, decisions, dead ends, findings, costs.",
-        params: &[AGENT, opt("max_items", Kind::UInt, "Max/section (<=50).")],
+        params: &[
+            AGENT,
+            opt("max_items", Kind::UInt, "Max/section (<=50)."),
+            PROJECT_ROOT,
+            ALLOW_HOME_ROOT,
+            VERBOSE,
+            MAX_BYTES,
+        ],
         run: brief,
     },
     Tool {
@@ -142,8 +168,24 @@ pub static TOOLS: &[Tool] = &[
             NOTE_ID,
             opt("scope", Kind::Str, "Relatum scope."),
             one_of("target", false, "relatum|docs.", promote::TARGETS),
+            PROJECT_ROOT,
+            ALLOW_HOME_ROOT,
         ],
         run: promote_note,
+    },
+    Tool {
+        name: "libellus_capsule_inoculation",
+        group: "core",
+        description: "Format a FailureCapsule dead-end note into a compact Gen-2 inoculation block.",
+        params: &[
+            NOTE_ID,
+            opt("agent", Kind::Str, "Agent."),
+            PROJECT_ROOT,
+            ALLOW_HOME_ROOT,
+            VERBOSE,
+            MAX_BYTES,
+        ],
+        run: crate::inoculation::run_mcp,
     },
     Tool {
         name: "libellus_spend",
@@ -165,6 +207,8 @@ pub static TOOLS: &[Tool] = &[
             opt("at", Kind::Str, "UTC time."),
             opt("cost_micro_usd", Kind::UInt, "Micro-USD."),
             opt("note", Kind::Str, "Note."),
+            PROJECT_ROOT,
+            ALLOW_HOME_ROOT,
         ],
         run: spend,
     },
@@ -179,11 +223,11 @@ pub static TOOLS: &[Tool] = &[
             opt("limit", Kind::Str, "Meter."),
             opt("archive", Kind::Bool, "With agent only."),
             opt("ablation", Kind::Bool, "KPI report; alone."),
-            opt(
-                "outcome",
-                Kind::FreeObject,
-                "Record outcome; alone.",
-            ),
+            opt("outcome", Kind::FreeObject, "Record outcome; alone."),
+            PROJECT_ROOT,
+            ALLOW_HOME_ROOT,
+            VERBOSE,
+            MAX_BYTES,
         ],
         run: ledger_report,
     },
@@ -191,7 +235,13 @@ pub static TOOLS: &[Tool] = &[
         name: "libellus_doctor",
         group: "core",
         description: "Diagnose setup and scan files. Read-only unless fix.",
-        params: &[opt("fix", Kind::Bool, "Reap stale temps/locks.")],
+        params: &[
+            opt("fix", Kind::Bool, "Reap stale temps/locks."),
+            PROJECT_ROOT,
+            ALLOW_HOME_ROOT,
+            VERBOSE,
+            MAX_BYTES,
+        ],
         run: crate::doctor::run,
     },
     Tool {
@@ -205,6 +255,8 @@ pub static TOOLS: &[Tool] = &[
             opt("parent", Kind::Str, "Outline parent."),
             opt("replace", Kind::Str, "Replace project."),
             opt("restore", Kind::Str, "Restore archive; alone."),
+            PROJECT_ROOT,
+            ALLOW_HOME_ROOT,
         ],
         run: crate::plan::run,
     },
@@ -218,6 +270,10 @@ pub static TOOLS: &[Tool] = &[
             opt("project", Kind::Str, "Project."),
             opt("open_only", Kind::Bool, "Default true."),
             opt("include_archived", Kind::Bool, "Include archive."),
+            PROJECT_ROOT,
+            ALLOW_HOME_ROOT,
+            VERBOSE,
+            MAX_BYTES,
         ],
         run: crate::board_view::run,
     },
@@ -242,6 +298,11 @@ pub(crate) const CAPSULE_FIELDS: &[Param] = &[
     opt("forbidden_dead_end", Kind::Str, "Do not retry."),
     opt("guardrail", Kind::Str, "Guardrail."),
     opt("target_scope", Kind::StrList, "Paths."),
+    opt("exit_code", Kind::Int, "Exit code."),
+    opt("source_location", Kind::Str, "File:line."),
+    opt("root_error", Kind::Str, "Root error."),
+    opt("defect_trigger_symptom", Kind::Str, "Causal chain."),
+    opt("one_guardrail", Kind::Str, "Guardrail."),
 ];
 
 pub(crate) const NOTE_FIELDS: &[Param] = &[
@@ -293,7 +354,7 @@ const OP_FIELDS: &[Param] = &[
 ];
 
 fn note_get(a: &Args) -> Result<Value, String> {
-    let store = Store::open()?;
+    let store = Store::open_with(&a.root_opts())?;
     let agent = a.str("agent").unwrap_or_default();
     let id = a.str("id").unwrap_or_default();
     Ok(note_full(&note::load_one(&store, agent, id)?))
@@ -412,7 +473,7 @@ fn note_value(n: &Note, body: bool) -> Value {
 }
 
 fn note_ls(a: &Args) -> Result<Value, String> {
-    let Some(store) = Store::find()? else {
+    let Some(store) = Store::find_with(&a.root_opts())? else {
         return Ok(Value::obj(vec![
             ("notes", Value::Array(Vec::new())),
             ("total", Value::uint(0)),
@@ -467,25 +528,49 @@ fn note_ls(a: &Args) -> Result<Value, String> {
         Value::Null
     };
     let bodies = a.bool("bodies").unwrap_or(false);
-    let mut pairs = vec![
-        (
-            "notes".to_string(),
-            Value::Array(notes.iter().map(|n| note_value(n, bodies)).collect()),
-        ),
-        ("total".to_string(), Value::uint(total as u64)),
-        ("offset".to_string(), Value::uint(offset as u64)),
-        ("returned".to_string(), Value::uint(returned)),
-        ("truncated".to_string(), Value::Bool(truncated)),
-        ("next_offset".to_string(), next_offset),
-        ("next_before_id".to_string(), next_before),
+    let note_vals: Vec<Value> = notes.iter().map(|n| note_value(n, bodies)).collect();
+    let compact = a.compact_opts();
+    // Single-note `--bodies true` without an explicit byte cap preserves the
+    // existing 4,000-character sentence-clipped body contract.
+    if compact.verbose || (bodies && compact.max_bytes.is_none() && note_vals.len() == 1) {
+        let mut pairs = vec![
+            ("notes".to_string(), Value::Array(note_vals)),
+            ("total".to_string(), Value::uint(total as u64)),
+            ("offset".to_string(), Value::uint(offset as u64)),
+            ("returned".to_string(), Value::uint(returned)),
+            ("truncated".to_string(), Value::Bool(truncated)),
+            ("next_offset".to_string(), next_offset),
+            ("next_before_id".to_string(), next_before),
+        ];
+        if !loaded.warnings.is_empty() {
+            pairs.push((
+                "warnings".to_string(),
+                Value::Array(loaded.warnings.iter().map(Value::str).collect()),
+            ));
+        }
+        return Ok(Value::Object(pairs));
+    }
+    let mut base: Vec<(&str, Value)> = vec![
+        ("total", Value::uint(total as u64)),
+        ("offset", Value::uint(offset as u64)),
+        ("returned", Value::uint(returned)),
+        ("truncated", Value::Bool(truncated)),
+        ("next_offset", next_offset),
+        ("next_before_id", next_before),
     ];
     if !loaded.warnings.is_empty() {
-        pairs.push((
-            "warnings".to_string(),
+        base.push((
+            "warnings",
             Value::Array(loaded.warnings.iter().map(Value::str).collect()),
         ));
     }
-    Ok(Value::Object(pairs))
+    Ok(compact_out::shape_items(
+        base,
+        "notes",
+        note_vals,
+        compact,
+        compact_out::LIST_MAX_BYTES,
+    ))
 }
 
 /// The cursor handed out as `next_before_id`: the note id, then `@` and its
@@ -565,11 +650,12 @@ fn brief(a: &Args) -> Result<Value, String> {
 }
 
 fn promote_note(a: &Args) -> Result<Value, String> {
-    promote::promote_to(
+    promote::promote_to_with(
         a.str("agent").unwrap_or_default(),
         a.str("id").unwrap_or_default(),
         a.str("scope"),
         a.str("target"),
+        &a.root_opts(),
     )
 }
 
@@ -581,6 +667,8 @@ fn spend(a: &Args) -> Result<Value, String> {
 /// ledger aside. The agent is optional for totals, so `LIBELLUS_AGENT` fills
 /// it only for archive.
 fn ledger_report(a: &Args) -> Result<Value, String> {
+    let root_opts = a.root_opts();
+    let compact = a.compact_opts();
     if let Some(outcome) = a.get("outcome") {
         if a.bool("ablation") == Some(true)
             || a.bool("archive") == Some(true)
@@ -593,7 +681,7 @@ fn ledger_report(a: &Args) -> Result<Value, String> {
                 "outcome stands alone; drop ablation, archive, agent, task, step and limit".into(),
             );
         }
-        return crate::ablation::record_outcome_value(outcome);
+        return crate::ablation::record_outcome_value_with(outcome, &root_opts);
     }
     if a.bool("ablation") == Some(true) {
         if a.bool("archive") == Some(true)
@@ -604,7 +692,12 @@ fn ledger_report(a: &Args) -> Result<Value, String> {
         {
             return Err("ablation stands alone; drop archive, agent, task, step and limit".into());
         }
-        return crate::ablation::report_from_cwd(None);
+        let val = crate::ablation::report_with(&root_opts, None)?;
+        return Ok(compact_out::shape_value(
+            val,
+            compact,
+            compact_out::REPORT_MAX_BYTES,
+        ));
     }
     if a.bool("archive") != Some(true) {
         return crate::ledger_cmd::report(a);
@@ -620,5 +713,5 @@ fn ledger_report(a: &Args) -> Result<Value, String> {
             .filter(|s| !s.is_empty())
             .ok_or("archive needs agent. Pass agent, or set LIBELLUS_AGENT.")?,
     };
-    crate::ledger_cmd::archive(&agent)
+    crate::ledger_cmd::archive_with(&agent, &root_opts)
 }

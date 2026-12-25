@@ -84,16 +84,72 @@ pub fn write_page(store: &Store, live: &Board) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Validate a user-supplied `--out` destination for `board --html`:
+/// - Reject empty/NUL paths, Windows device namespaces/DOS device names
+///   (`CONIN$`, `CONOUT$`, `CLOCK$`, `\\?\CON`, etc.), and NTFS ADS (`:ads`)
+///   via `velum::root` + `fsx::reserved_name`.
+/// - Reject trailing dots or spaces on any component (preventing NTFS aliasing
+///   like `trail.` -> `trail`).
+/// - Reject any existing symlink, NTFS junction, or reparse point at any
+///   ancestor component or the leaf.
+fn validate_out_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err("output path is empty or contains a NUL byte".into());
+    }
+    let raw_path = std::path::Path::new(raw);
+    crate::velum::root::validate_root_path(raw_path, true).map_err(|e| e.to_string())?;
+    if crate::velum::root::has_ntfs_ads(raw_path) {
+        return Err(format!(
+            "unsafe output path rejected: NTFS alternate data stream not allowed: '{}'",
+            fsx::clip(raw, 80)
+        ));
+    }
+    let stripped = crate::velum::root::strip_verbatim_prefix(raw_path);
+    let stripped_s = stripped.to_string_lossy();
+    let tail = {
+        let b = stripped_s.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            &stripped_s[2..]
+        } else {
+            &stripped_s[..]
+        }
+    };
+    for seg in tail.split(['\\', '/']) {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            continue;
+        }
+        if seg.ends_with('.') || seg.ends_with(' ') {
+            return Err(format!(
+                "unsafe output path rejected: component '{}' cannot end with a dot or space",
+                fsx::clip(seg, 60)
+            ));
+        }
+        if fsx::reserved_name(seg) {
+            return Err(format!(
+                "unsafe output path rejected: '{}' is a reserved Windows device name",
+                fsx::clip(seg, 60)
+            ));
+        }
+    }
+    let path = PathBuf::from(raw);
+    fsx::refuse_ancestor_symlinks(&path)?;
+    fsx::refuse_special(&path)?;
+    Ok(path)
+}
+
 /// Load everything and write the page to `out`, or to `.libellus/board.html`.
 pub fn regenerate(store: &Store, out: Option<&str>) -> Result<PathBuf, String> {
+    let path = match out {
+        Some(p) => validate_out_path(p)?,
+        None => {
+            let p = fsx::join_child(&store.dir, &["board.html"])?;
+            fsx::refuse_special(&p)?;
+            p
+        }
+    };
     let live = board::load(store)?;
     let archived = board::load_archive(store)?;
     let page = render(store, &live, &archived, &questions(store), &fsx::now_iso());
-    let path = match out {
-        Some(p) => PathBuf::from(p),
-        None => fsx::join_child(&store.dir, &["board.html"])?,
-    };
-    fsx::refuse_special(&path)?;
     fsx::write_atomic(&path, page.as_bytes(), true)?;
     Ok(path)
 }

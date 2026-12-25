@@ -11,7 +11,7 @@ const MAX_TEXT: usize = 16_384;
 pub fn run(a: &Args) -> Result<Value, String> {
     let agent = a.str("agent").unwrap_or_default();
     board::check_agent(agent, "agent")?;
-    let Some(store) = Store::find()? else {
+    let Some(store) = Store::find_with(&a.root_opts())? else {
         return Ok(Value::obj(vec![
             ("text", Value::String(format!("The board is empty. Plan with {} (an outline makes a whole tree in one call).\n", crate::tool::seen("libellus_plan")))),
             ("counts", board::Board::default().counts().to_value()),
@@ -62,15 +62,29 @@ pub fn run(a: &Args) -> Result<Value, String> {
             text.push_str(&board::render_tree(&arch.board, Some(&keep), agent));
         }
     }
+    let compact = a.compact_opts();
     let mut truncated = false;
-    if text.len() > MAX_TEXT {
-        let mut end = MAX_TEXT;
-        while !text.is_char_boundary(end) {
-            end -= 1;
+    let text_cap = if compact.verbose {
+        MAX_TEXT
+    } else {
+        compact
+            .max_bytes
+            .unwrap_or(crate::compact_out::BOARD_MAX_BYTES)
+            .saturating_sub(256)
+            .max(128)
+    };
+    if text.len() > text_cap {
+        if compact.verbose {
+            let mut end = MAX_TEXT;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let cut = text[..end].rfind('\n').map(|i| i + 1).unwrap_or(end);
+            text.truncate(cut);
+            text.push_str("Cut at 16 KiB. Narrow with project or owner.\n");
+        } else {
+            text = crate::compact_out::shape_text(&text, compact, text_cap).text;
         }
-        let cut = text[..end].rfind('\n').map(|i| i + 1).unwrap_or(end);
-        text.truncate(cut);
-        text.push_str("Cut at 16 KiB. Narrow with project or owner.\n");
         truncated = true;
     }
     if text.is_empty() {
@@ -122,7 +136,11 @@ pub fn run(a: &Args) -> Result<Value, String> {
             Value::Array(live.warnings.iter().map(Value::str).collect()),
         ));
     }
-    Ok(Value::obj(pairs))
+    Ok(crate::compact_out::shape_value(
+        Value::obj(pairs),
+        compact,
+        crate::compact_out::BOARD_MAX_BYTES,
+    ))
 }
 
 /// The brief's view of the board for one agent.

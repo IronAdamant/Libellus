@@ -13,6 +13,7 @@
 use crate::fsx;
 use crate::json::Value;
 use crate::note::{self, Note};
+use crate::root_ctx::RootOpts;
 use crate::store::{Locked, Store};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -27,12 +28,23 @@ pub fn promote_to(
     scope: Option<&str>,
     target: Option<&str>,
 ) -> Result<Value, String> {
+    promote_to_with(agent, id, scope, target, &RootOpts::default())
+}
+
+/// Promote a note using explicit per-call `RootOpts`.
+pub fn promote_to_with(
+    agent: &str,
+    id: &str,
+    scope: Option<&str>,
+    target: Option<&str>,
+    opts: &RootOpts,
+) -> Result<Value, String> {
     match target.unwrap_or("relatum") {
         "relatum" => {
             let scope = scope
                 .filter(|s| !s.is_empty())
                 .ok_or("missing required argument: scope (required when target is relatum)")?;
-            promote(agent, id, scope)
+            promote_with(agent, id, scope, opts)
         }
         "docs" => {
             if scope.is_some_and(|s| !s.is_empty()) {
@@ -40,7 +52,7 @@ pub fn promote_to(
                     "scope is only for target relatum; drop scope when promoting to docs".into(),
                 );
             }
-            promote_docs(agent, id)
+            promote_docs_with(agent, id, opts)
         }
         other => Err(format!(
             "target \"{}\" must be one of: {}",
@@ -51,7 +63,11 @@ pub fn promote_to(
 }
 
 pub fn promote(agent: &str, id: &str, scope: &str) -> Result<Value, String> {
-    let store = Store::open()?;
+    promote_with(agent, id, scope, &RootOpts::default())
+}
+
+pub fn promote_with(agent: &str, id: &str, scope: &str, opts: &RootOpts) -> Result<Value, String> {
+    let store = Store::open_with(opts)?;
     let note_path = note::note_path(&store, agent, id)?;
     // The same lock as resolve, held across the read, the Relatum write and
     // the rewrite, so a concurrent resolve or second promote cannot be lost.
@@ -65,7 +81,7 @@ pub fn promote(agent: &str, id: &str, scope: &str) -> Result<Value, String> {
         return Err(format!("note \"{id}\" is already promoted as {existing}"));
     }
     let kind = relatum_kind(&note)?;
-    let root = find_relatum()?;
+    let root = find_relatum_from(Some(&store.project), opts.allow_home_root)?;
     let base = id_segments(scope, id)?;
     let source = note::note_ref(agent, id);
     let written = write_relatum(&root, &base, &note, agent, kind, &source)?;
@@ -94,7 +110,11 @@ pub fn promote(agent: &str, id: &str, scope: &str) -> Result<Value, String> {
 /// a ratified `dead-end` invariant to `<project>/docs/invariants.md`. Repeat
 /// calls for the same note are idempotent and write no duplicate entry.
 pub fn promote_docs(agent: &str, id: &str) -> Result<Value, String> {
-    let store = Store::open()?;
+    promote_docs_with(agent, id, &RootOpts::default())
+}
+
+pub fn promote_docs_with(agent: &str, id: &str, opts: &RootOpts) -> Result<Value, String> {
+    let store = Store::open_with(opts)?;
     let note_path = note::note_path(&store, agent, id)?;
     let _docs_lock = store.lock(Locked::Docs)?;
     let _note_lock = if note_path.parent().is_some_and(|parent| parent.is_dir()) {
@@ -128,12 +148,14 @@ pub fn promote_docs(agent: &str, id: &str) -> Result<Value, String> {
                 "note \"{id}\" is already promoted as {existing}; a note can be promoted to only one target (relatum or docs)"
             ));
         }
-        if let Some(reply) = check_existing_docs(&store, id, &note, &existing, &source, &marker)? {
+        if let Some(reply) =
+            check_existing_docs(&store, opts, id, &note, &existing, &source, &marker)?
+        {
             return Ok(reply);
         }
     }
     let slug = doc_slug(id);
-    let root = docs_root(&store)?;
+    let root = docs_root(&store, opts)?;
     let docs_dir = fsx::join_child(&root, &["docs"])?;
     ensure_dir(&docs_dir)?;
     if note.kind == "decision" {
@@ -148,26 +170,22 @@ pub fn promote_docs(agent: &str, id: &str) -> Result<Value, String> {
 }
 
 /// Repo root where Git-tracked `docs/` lives. When `LIBELLUS_DIR` points to an
-/// externalized scratch store, anchor `docs/` at the active Git repository root
-/// (walking up from CWD for `.git`, else CWD) rather than beside the external
-/// scratch store.
-fn docs_root(store: &Store) -> Result<PathBuf, String> {
-    let external =
-        std::env::var_os("LIBELLUS_DIR").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+/// externalized scratch store and no per-call `project_root` was passed, anchor
+/// `docs/` at the active Git repository root (via `velum::root::discover_git_root`).
+fn docs_root(store: &Store, opts: &RootOpts) -> Result<PathBuf, String> {
+    if opts.project_root.is_some() {
+        return Ok(store.project.clone());
+    }
+    let external = crate::root_ctx::env_store_dir().is_some();
     if !external {
         return Ok(store.project.clone());
     }
     let cwd =
         std::env::current_dir().map_err(|e| format!("cannot read the working folder: {e}"))?;
-    let mut cur = cwd.as_path();
-    loop {
-        if fs::symlink_metadata(cur.join(".git")).is_ok() {
-            return Ok(cur.to_path_buf());
-        }
-        match cur.parent() {
-            Some(p) => cur = p,
-            None => return Ok(cwd),
-        }
+    match crate::velum::root::discover_git_root(&cwd, opts.allow_home_root) {
+        Ok(root) => Ok(root),
+        Err(crate::velum::root::RootError::NotGitRepo(_)) => Ok(cwd),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -248,13 +266,14 @@ fn has_source_marker(text: &str, marker: &str) -> bool {
 
 fn check_existing_docs(
     store: &Store,
+    opts: &RootOpts,
     id: &str,
     note: &Note,
     existing: &str,
     source: &str,
     marker: &str,
 ) -> Result<Option<Value>, String> {
-    let root = docs_root(store)?;
+    let root = docs_root(store, opts)?;
     let docs_dir = fsx::join_child(&root, &["docs"])?;
     if let Some(rel) = existing.strip_prefix("docs:decisions/") {
         let decisions_dir = fsx::join_child(&docs_dir, &["decisions"])?;
@@ -563,21 +582,50 @@ fn relatum_kind(note: &Note) -> Result<&'static str, String> {
 /// symlink (a shared store, or `/tmp` on macOS). A `.swarmnotes` found by
 /// walking up that is a symlink or a file is refused, and the walk does not
 /// carry on to a parent store, the same rule as `.libellus`.
-pub(crate) fn find_relatum() -> Result<PathBuf, String> {
+pub(crate) fn find_relatum_from(
+    start: Option<&Path>,
+    allow_home_root: bool,
+) -> Result<PathBuf, String> {
     if let Some(env) = std::env::var_os("SWARMNOTES_DIR") {
         if !env.is_empty() {
             let raw = env.to_string_lossy().to_string();
-            let dir = PathBuf::from(env);
-            if !dir.is_dir() {
+            let dir = PathBuf::from(&env);
+            let sanitized = crate::velum::root::validate_root_path(&dir, allow_home_root)
+                .map_err(|e| format!("SWARMNOTES_DIR={raw}: {e}"))?;
+            let resolved = match fs::canonicalize(&sanitized) {
+                Ok(c) => crate::velum::root::strip_verbatim_prefix(&c),
+                Err(_) if sanitized.is_absolute() => sanitized.clone(),
+                Err(_) => std::env::current_dir()
+                    .map(|cwd| crate::velum::root::strip_verbatim_prefix(&cwd.join(&sanitized)))
+                    .unwrap_or_else(|_| sanitized.clone()),
+            };
+            crate::velum::root::validate_root_path(&resolved, allow_home_root)
+                .map_err(|e| format!("SWARMNOTES_DIR={raw}: {e}"))?;
+            if resolved.file_name().and_then(|n| n.to_str()) == Some(".swarmnotes") {
+                if let Some(parent) = resolved.parent() {
+                    crate::velum::root::validate_root_path(parent, allow_home_root)
+                        .map_err(|e| format!("SWARMNOTES_DIR={raw}: {e}"))?;
+                }
+            }
+            if !sanitized.is_dir() {
                 return Err(format!("SWARMNOTES_DIR={raw} is not a directory"));
             }
-            return Ok(dir);
+            return Ok(sanitized);
         }
     }
-    let cwd =
-        std::env::current_dir().map_err(|e| format!("cannot read the working folder: {e}"))?;
-    let mut cur = cwd.as_path();
+    let owned_start;
+    let mut cur = match start {
+        Some(p) => p,
+        None => {
+            owned_start = std::env::current_dir()
+                .map_err(|e| format!("cannot read the working folder: {e}"))?;
+            owned_start.as_path()
+        }
+    };
     loop {
+        if crate::root_ctx::stop_before_ancestor(cur, allow_home_root) {
+            break;
+        }
         let cand = cur.join(".swarmnotes");
         if let Ok(meta) = fs::symlink_metadata(&cand) {
             if meta.is_dir() {

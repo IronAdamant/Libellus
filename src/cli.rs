@@ -34,8 +34,10 @@ USAGE
   libellus board --html [--out PATH]          write the read-only page (default .libellus/board.html)
   libellus ls --agent A [--kind K] [--status S] [--limit N] [--offset N] [--before_id ID] [--bodies]
                 [--expired]           only questions closed by expiry
-  libellus brief --agent A [--max_items N] [--host text|cursor]
+  libellus brief --agent A [--max_items N] [--host text|cursor] [--verbose] [--max_bytes N]
                                               print the compaction brief as text
+  libellus capsule-inoculation --id I [--agent A] [--json] [--verbose] [--max-bytes N]
+                                              distill a FailureCapsule note into a Gen-2 block
   libellus promote --agent A --id I [--scope SCOPE] [--target relatum|docs]
   libellus spend --agent A --task T [--step S] [--model M] [--tokens_in N] [--tokens_out N]
                  [--cache_read N] [--cache_write N] [--context N] [--key K] [--at TIME]
@@ -55,7 +57,8 @@ USAGE
                                       append opt-in task quality outcomes to outcomes.jsonl
   libellus ablation [--risk_tier R0|R1|R2] [--json]
                                       compute the 5 quality KPIs and the 30-task pruning report
-  libellus ready [--json]             is the store set up? (one line; exit 0)
+  libellus ready [--json] [--project-root PATH] [--allow-home-root]
+                                      is the store set up? (5-state health; one line)
   libellus ledger --agent A --archive   move the ledger into archive/ and start a fresh one
   libellus hook --agent NAME [--host cursor|claude|agy|generic]
   libellus hook-run session-start --agent NAME [--host claude|agy] | subagent-start
@@ -64,6 +67,11 @@ USAGE
   libellus doctor [--fix]             diagnose the setup; exit 1 when a check fails
   libellus mcp                        start the stdio MCP server (same as libellus-mcp)
   libellus --version
+
+COMMON FLAGS
+  --project-root PATH (--project_root)   resolve store from PATH (refuses $HOME/root)
+  --allow-home-root (--allow_home_root)  override $HOME/filesystem-root refusal
+  --verbose / --max-bytes N (--max_bytes) disable or tune compact-by-default output
 
 LIBELLUS_AGENT supplies --agent when a command requires one and the flag is omitted.
 libellus ledger does not use it: with no --agent it sums every agent.
@@ -74,7 +82,7 @@ written --name -- --value."#;
 
 pub fn run(args: &[String], as_mcp: bool) -> i32 {
     if as_mcp {
-        return crate::mcp::serve(&SERVER);
+        return crate::mcp::run_cli(&SERVER, args);
     }
     let Some(cmd) = args.first() else {
         eprintln!("{HELP}");
@@ -110,16 +118,7 @@ pub fn run(args: &[String], as_mcp: bool) -> i32 {
     // something to ignore.
     let fixed = matches!(
         cmd.as_str(),
-        "--version"
-            | "-V"
-            | "version"
-            | "--help"
-            | "-h"
-            | "help"
-            | "mcp"
-            | "serve-mcp"
-            | "init"
-            | "check"
+        "--version" | "-V" | "version" | "--help" | "-h" | "help" | "mcp" | "serve-mcp"
     );
     if fixed {
         if let Some(extra) = args.get(1) {
@@ -136,43 +135,31 @@ pub fn run(args: &[String], as_mcp: bool) -> i32 {
         )),
         "--help" | "-h" | "help" => write_out(&format!("{HELP}\n")),
         "mcp" | "serve-mcp" => crate::mcp::serve(&SERVER),
-        "init" => finish(
-            Store::init()
-                .map(|s| Value::obj(vec![("store", Value::String(s.dir.display().to_string()))])),
+        "init" => finish_coded(
+            crate::root_ctx::parse_root_only_flags("init", &args[1..]).and_then(|opts| {
+                Store::init_with(&opts)
+                    .map(|s| {
+                        Value::obj(vec![("store", Value::String(s.dir.display().to_string()))])
+                    })
+                    .map_err(|e| (1, e))
+            }),
         ),
-        "check" => finish(crate::check::run()),
+        "check" => finish_coded(
+            crate::root_ctx::parse_root_only_flags("check", &args[1..])
+                .and_then(|opts| crate::check::run_with(&opts).map_err(|e| (1, e))),
+        ),
         "spend" if args[1..].iter().any(|a| a == "--stdin") => {
-            if args.len() != 2 {
-                eprintln!(
-                    "error: spend --stdin takes no other flag; every field comes from the lines"
-                );
-                return 2;
-            }
-            let mut text = String::new();
-            if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut text) {
-                eprintln!("error: cannot read stdin: {e}");
-                return 1;
-            }
-            finish(crate::ledger_feed::spend_stdin(&text))
+            finish_coded(crate::ledger_feed::run_stdin_cli(&args[1..]))
         }
         "ready" => crate::ready::run(&args[1..]),
+        "capsule-inoculation" | "capsule_inoculation" => {
+            finish_text(crate::inoculation::run_cli(&args[1..]))
+        }
         "outcome" => finish_coded(crate::ablation::run_outcome_cli(&args[1..])),
-        "ablation" => match crate::ablation::run_ablation_cli(&args[1..]) {
-            Ok(text) => write_out(&text),
-            Err((code, msg)) => {
-                eprintln!("error: {msg}");
-                code
-            }
-        },
+        "ablation" => finish_text(crate::ablation::run_ablation_cli(&args[1..])),
         "hook-run" => crate::hook::run(&args[1..]),
         "board" if args[1..].iter().any(|a| a == "--html") => board_html(&args[1..]),
-        "hook" => match crate::hook::from_argv(&args[1..]) {
-            Ok(text) => write_out(&text),
-            Err(e) => {
-                eprintln!("error: {e}");
-                2
-            }
-        },
+        "hook" => finish_text(crate::hook::from_argv(&args[1..]).map_err(|e| (2, e))),
         other => match tools::TOOLS
             .iter()
             .find(|t| t.name.strip_prefix("libellus_") == Some(other))
@@ -226,7 +213,9 @@ pub fn run(args: &[String], as_mcp: bool) -> i32 {
                                         "{}\n",
                                         Value::obj(vec![(
                                             "additional_context",
-                                            Value::String(text.to_string()),
+                                            Value::String(crate::privacy_guard::fence_hook_brief(
+                                                text,
+                                            )),
                                         )])
                                         .to_json()
                                     ));
@@ -242,25 +231,25 @@ pub fn run(args: &[String], as_mcp: bool) -> i32 {
     }
 }
 
-/// `libellus board --html [--out PATH]`: write the read-only page.
+const fn flag_param(name: &'static str, kind: Kind) -> Param {
+    Param {
+        name,
+        kind,
+        required: false,
+        doc: "",
+        choices: &[],
+    }
+}
+
+/// `libellus board --html [--out PATH] [--project-root PATH] [--allow-home-root]`.
 fn board_html(argv: &[String]) -> i32 {
-    let params = [
-        Param {
-            name: "html",
-            kind: Kind::Bool,
-            required: false,
-            doc: "",
-            choices: &[],
-        },
-        Param {
-            name: "out",
-            kind: Kind::Str,
-            required: false,
-            doc: "",
-            choices: &[],
-        },
+    const PARAMS: &[Param] = &[
+        flag_param("html", Kind::Bool),
+        flag_param("out", Kind::Str),
+        flag_param("project_root", Kind::Str),
+        flag_param("allow_home_root", Kind::Bool),
     ];
-    let parsed = match parse_flags(&params, argv) {
+    let parsed = match parse_flags(PARAMS, argv) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e} (board --html takes only --out PATH)");
@@ -268,7 +257,17 @@ fn board_html(argv: &[String]) -> i32 {
         }
     };
     let out = parsed.get("out").and_then(Value::as_str);
-    finish(Store::open().and_then(|store| {
+    let opts = crate::root_ctx::RootOpts {
+        project_root: parsed
+            .get("project_root")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        allow_home_root: parsed
+            .get("allow_home_root")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+    finish(Store::open_with(&opts).and_then(|store| {
         crate::html::regenerate(&store, out)
             .map(|p| Value::obj(vec![("html", Value::String(p.display().to_string()))]))
     }))
@@ -287,6 +286,16 @@ fn finish(r: Result<Value, String>) -> i32 {
 fn finish_coded(r: Result<Value, (i32, String)>) -> i32 {
     match r {
         Ok(v) => write_out(&format!("{}\n", v.to_json())),
+        Err((code, e)) => {
+            eprintln!("error: {e}");
+            code
+        }
+    }
+}
+
+fn finish_text(r: Result<String, (i32, String)>) -> i32 {
+    match r {
+        Ok(text) => write_out(&text),
         Err((code, e)) => {
             eprintln!("error: {e}");
             code
@@ -375,6 +384,12 @@ pub(crate) fn parse_flags(params: &[Param], argv: &[String]) -> Result<Value, St
                     .parse()
                     .map_err(|_| format!("--{shown} must be a whole number, got \"{v}\""))?;
                 pairs.push((flag, Value::uint(n)));
+            }
+            (Kind::Int, Some(v)) => {
+                let n: i64 = v
+                    .parse()
+                    .map_err(|_| format!("--{shown} must be an integer, got \"{v}\""))?;
+                pairs.push((flag, Value::int(n)));
             }
             (Kind::StrList, Some(v)) => match pairs.iter_mut().find(|(k, _)| *k == flag) {
                 Some((_, Value::Array(items))) => items.push(Value::str(v.as_str())),

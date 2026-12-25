@@ -239,15 +239,30 @@ pub enum FileKind {
     Other,
 }
 
+/// True if `meta` is a symlink or (on Windows) an NTFS junction / reparse point.
+pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn file_kind(path: &Path) -> Result<FileKind, String> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FileKind::Missing),
         Err(e) => Err(format!("cannot stat {}: {e}", path.display())),
         Ok(meta) => {
-            let kind = meta.file_type();
-            if kind.is_symlink() {
+            if is_symlink_or_reparse(&meta) {
                 Ok(FileKind::Symlink)
-            } else if kind.is_file() {
+            } else if meta.file_type().is_file() {
                 Ok(FileKind::Regular { len: meta.len() })
             } else {
                 Ok(FileKind::Other)
@@ -330,13 +345,24 @@ pub fn valid_slug(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
-/// A name Windows reserves for a device (`con`, `nul`, `com1` and so on),
-/// with or without an extension. Such a file cannot be made or opened on
-/// Windows, so it is refused on every platform to keep a store portable.
+/// A name Windows reserves for a device (`con`, `nul`, `conin$`, `conout$`,
+/// `clock$`, `com1`..`com9`, `lpt1`..`lpt9`), with or without an extension,
+/// trailing dots/spaces, or ADS suffix. Such a file cannot be made or opened
+/// safely on Windows, so it is refused on every platform to keep a store portable.
 pub fn reserved_name(seg: &str) -> bool {
-    let stem = seg.split('.').next().unwrap_or(seg).to_ascii_lowercase();
+    let trimmed = seg
+        .split(':')
+        .next()
+        .unwrap_or(seg)
+        .trim_end_matches([' ', '.']);
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches(' ')
+        .to_ascii_lowercase();
     match stem.as_str() {
-        "con" | "prn" | "aux" | "nul" => true,
+        "con" | "prn" | "aux" | "nul" | "conin$" | "conout$" | "clock$" => true,
         _ => {
             let b = stem.as_bytes();
             b.len() == 4
@@ -411,12 +437,37 @@ fn refuse_symlinks(base: &Path, full: &Path) -> Result<(), String> {
         for c in rest.components() {
             cur.push(c);
             if let Ok(m) = fs::symlink_metadata(&cur) {
-                if m.file_type().is_symlink() {
+                if is_symlink_or_reparse(&m) {
                     return Err(format!(
                         "{} is a symlink; refusing to follow it",
                         cur.display()
                     ));
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Walk every prefix component of `path` and refuse any existing symlink or
+/// Windows NTFS junction/reparse point before opening or creating the leaf.
+pub fn refuse_ancestor_symlinks(path: &Path) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    for c in path.components() {
+        cur.push(c.as_os_str());
+        if matches!(c, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(cur.to_str(), Some("/tmp" | "/var" | "/etc")) {
+            continue;
+        }
+        if let Ok(m) = fs::symlink_metadata(&cur) {
+            if is_symlink_or_reparse(&m) {
+                return Err(format!(
+                    "{} is a symlink or reparse point; refusing to follow it",
+                    cur.display()
+                ));
             }
         }
     }
@@ -457,8 +508,9 @@ pub fn clip(s: &str, max: usize) -> String {
     crate::text::clip(s, max)
 }
 
-/// Join `segments` under `base`. `.`, `..`, empty segments, and any symlink
-/// along the way are refused. The grammar of a segment is the caller's job.
+/// Join `segments` under `base`. `.`, `..`, empty segments, NTFS ADS (`:`),
+/// trailing dots/spaces, Windows device names, and any symlink or reparse
+/// point along the way are refused.
 pub fn join_child(base: &Path, segments: &[&str]) -> Result<PathBuf, String> {
     if segments.is_empty() {
         return Err("path is empty".into());
@@ -470,6 +522,10 @@ pub fn join_child(base: &Path, segments: &[&str]) -> Result<PathBuf, String> {
             || s.contains('\0')
             || s.contains('/')
             || s.contains('\\')
+            || s.contains(':')
+            || s.ends_with('.')
+            || s.ends_with(' ')
+            || reserved_name(s)
         {
             return Err(format!("path segment \"{}\" is not allowed", clip(s, 40)));
         }

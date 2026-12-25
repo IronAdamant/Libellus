@@ -10,6 +10,7 @@
 
 use crate::fsx;
 use crate::json::Value;
+use crate::root_ctx::{self, ResolvedRoot, RootOpts};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -42,21 +43,21 @@ pub struct Store {
     pub project: PathBuf,
 }
 
-/// `$LIBELLUS_DIR`, when it is set to something other than blank. An empty
-/// value is treated as unset, like the other Libellus variables.
+/// `$LIBELLUS_DIR` (or `$LIBELLUS_STORE`), when set to something non-blank.
 fn env_dir() -> Option<PathBuf> {
-    let v = std::env::var_os("LIBELLUS_DIR")?;
-    if v.to_str().is_some_and(|s| s.trim().is_empty()) {
-        return None;
-    }
-    Some(PathBuf::from(v))
+    root_ctx::env_store_dir()
 }
 
 impl Store {
     /// The store, or an error that says there is none. Writers use
     /// `open_or_create`; readers use `find` and answer plainly when it is `None`.
     pub fn open() -> Result<Store, String> {
-        Store::find()?.ok_or_else(|| {
+        Store::open_with(&RootOpts::default())
+    }
+
+    /// Opens the store for the given per-call `RootOpts`.
+    pub fn open_with(opts: &RootOpts) -> Result<Store, String> {
+        Store::find_with(opts)?.ok_or_else(|| {
             "no notes yet: there is no .libellus folder here or above. The first note, board item or spend creates it (or run `libellus init`)".to_string()
         })
     }
@@ -65,42 +66,69 @@ impl Store {
     /// create it. The flag is true when this call created it, so the reply
     /// can say so once.
     pub fn open_or_create() -> Result<(Store, bool), String> {
-        match Store::find()? {
+        Store::open_or_create_with(&RootOpts::default())
+    }
+
+    /// Opens or creates the store for the given per-call `RootOpts`.
+    pub fn open_or_create_with(opts: &RootOpts) -> Result<(Store, bool), String> {
+        match Store::find_with(opts)? {
             Some(store) => Ok((store, false)),
-            None => Store::init().map(|s| (s, true)),
+            None => Store::init_with(opts).map(|s| (s, true)),
         }
     }
 
     /// The store, or `None` when there is none yet. A damaged one is an error.
     pub fn find() -> Result<Option<Store>, String> {
-        if let Some(dir) = env_dir() {
-            if fs::symlink_metadata(&dir).is_err() {
-                return Ok(None);
-            }
-            return Store::at_found(dir);
-        }
-        let cwd =
-            std::env::current_dir().map_err(|e| format!("cannot read the working folder: {e}"))?;
-        let mut cur: &Path = &cwd;
-        loop {
-            let cand = cur.join(".libellus");
-            if let Ok(m) = fs::symlink_metadata(&cand) {
-                if m.is_dir() {
-                    return Store::at_found(cand);
+        Store::find_with(&RootOpts::default())
+    }
+
+    /// Finds the store using per-call `RootOpts` (resolving nearest git root
+    /// and refusing `$HOME` / filesystem roots unless `allow_home_root` is set).
+    pub fn find_with(opts: &RootOpts) -> Result<Option<Store>, String> {
+        match root_ctx::resolve(opts)? {
+            ResolvedRoot::ExplicitStore(dir) => {
+                if fs::symlink_metadata(&dir).is_err() {
+                    return Ok(None);
                 }
-                // A symlink or file here is this folder's store gone wrong.
-                // Walking past it would write into a parent's store instead.
-                return Err(format!(
-                    "{} is not a folder (a symlink or file); refusing to use it or a store above it",
-                    cand.display()
-                ));
+                Store::at_found(dir)
             }
-            match cur.parent() {
-                Some(p) => cur = p,
-                None => break,
+            ResolvedRoot::Search {
+                start,
+                ceiling,
+                allow_home_root,
+                ..
+            } => {
+                let mut cur: &Path = &start;
+                loop {
+                    if root_ctx::stop_before_ancestor(cur, allow_home_root) {
+                        break;
+                    }
+                    let cand = cur.join(".libellus");
+                    if let Ok(m) = fs::symlink_metadata(&cand) {
+                        if m.is_dir() {
+                            return Store::at_found(cand);
+                        }
+                        // A symlink or file here is this folder's store gone wrong.
+                        // Walking past it would write into a parent's store instead.
+                        return Err(format!(
+                            "{} is not a folder (a symlink or file); refusing to use it or a store above it",
+                            cand.display()
+                        ));
+                    }
+                    if ceiling
+                        .as_deref()
+                        .is_some_and(|c| root_ctx::same_dir(cur, c))
+                    {
+                        break;
+                    }
+                    match cur.parent() {
+                        Some(p) => cur = p,
+                        None => break,
+                    }
+                }
+                Ok(None)
             }
         }
-        Ok(None)
     }
 
     /// A folder that exists. One without an `agents` folder is a store that
@@ -147,13 +175,16 @@ impl Store {
         Ok(Store { dir, project })
     }
 
-    /// Create `.libellus/` in the working directory. Safe to repeat.
+    /// Create `.libellus/` in the resolved project root. Safe to repeat.
     pub fn init() -> Result<Store, String> {
-        let dir = match env_dir() {
-            Some(dir) => dir,
-            None => std::env::current_dir()
-                .map_err(|e| format!("cannot read the working folder: {e}"))?
-                .join(".libellus"),
+        Store::init_with(&RootOpts::default())
+    }
+
+    /// Create `.libellus/` using per-call `RootOpts`. Safe to repeat.
+    pub fn init_with(opts: &RootOpts) -> Result<Store, String> {
+        let dir = match root_ctx::resolve(opts)? {
+            ResolvedRoot::ExplicitStore(dir) => dir,
+            ResolvedRoot::Search { init_root, .. } => init_root.join(".libellus"),
         };
         fsx::make_private_dir(&dir.join("agents"))?;
         Store::at(dir)
@@ -297,23 +328,47 @@ pub fn say_created(
     Ok(value)
 }
 
-/// The folder whose AGENTS.md chooses the tool groups. With a store, that is
-/// the folder holding it. Before `libellus init`, it is the parent of
-/// `$LIBELLUS_DIR` when that is set, otherwise the nearest folder walking up
-/// from the working directory that has an AGENTS.md, the same walk that
-/// finds a store.
+/// The folder whose AGENTS.md chooses the tool groups.
 pub fn project_dir() -> Option<PathBuf> {
-    if let Ok(store) = Store::open() {
+    project_dir_with(&RootOpts::default())
+}
+
+/// Resolves the project folder for `AGENTS.md` tool-group lookup under `opts`.
+pub fn project_dir_with(opts: &RootOpts) -> Option<PathBuf> {
+    if let Ok(store) = Store::open_with(opts) {
         return Some(store.project);
+    }
+    if opts.project_root.is_some() {
+        return match root_ctx::resolve(opts).ok()? {
+            ResolvedRoot::ExplicitStore(d) => d.parent().map(Path::to_path_buf),
+            ResolvedRoot::Search { init_root, .. } => Some(init_root),
+        };
     }
     if let Some(dir) = env_dir() {
         return dir.parent().map(Path::to_path_buf);
     }
-    let cwd = std::env::current_dir().ok()?;
-    let mut cur: &Path = &cwd;
+    let ResolvedRoot::Search {
+        start,
+        ceiling,
+        allow_home_root,
+        ..
+    } = root_ctx::resolve(opts).ok()?
+    else {
+        return None;
+    };
+    let mut cur: &Path = &start;
     loop {
+        if root_ctx::stop_before_ancestor(cur, allow_home_root) {
+            return None;
+        }
         if fs::symlink_metadata(cur.join("AGENTS.md")).is_ok() {
             return Some(cur.to_path_buf());
+        }
+        if ceiling
+            .as_deref()
+            .is_some_and(|c| root_ctx::same_dir(cur, c))
+        {
+            return None;
         }
         cur = cur.parent()?;
     }

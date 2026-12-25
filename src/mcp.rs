@@ -31,19 +31,20 @@ pub struct Server {
 enum Next {
     Eof,
     Data(Vec<u8>),
-    TooLong,
+    TooLong(Option<Value>),
 }
 
 fn read_line(r: &mut impl BufRead) -> std::io::Result<Next> {
     let mut buf: Vec<u8> = Vec::new();
     let mut too_long = false;
+    let mut overflow_id: Option<Value> = None;
     loop {
         let chunk = r.fill_buf()?;
         if chunk.is_empty() {
             return Ok(if buf.is_empty() && !too_long {
                 Next::Eof
             } else if too_long {
-                Next::TooLong
+                Next::TooLong(overflow_id)
             } else {
                 Next::Data(buf)
             });
@@ -54,8 +55,14 @@ fn read_line(r: &mut impl BufRead) -> std::io::Result<Next> {
         };
         if !too_long {
             if buf.len() + take > MAX_LINE + 1 {
+                let want = crate::mcp_id::OVERSIZED_PREFIX_BYTES
+                    .saturating_sub(buf.len())
+                    .min(take);
+                buf.extend_from_slice(&chunk[..want]);
+                overflow_id = crate::mcp_id::extract_top_level_id(&buf);
                 too_long = true;
                 buf.clear();
+                buf.shrink_to(0);
             } else {
                 buf.extend_from_slice(&chunk[..take]);
             }
@@ -63,12 +70,56 @@ fn read_line(r: &mut impl BufRead) -> std::io::Result<Next> {
         r.consume(take);
         if done {
             if too_long {
-                return Ok(Next::TooLong);
+                return Ok(Next::TooLong(overflow_id));
             }
             while matches!(buf.last(), Some(b'\n' | b'\r')) {
                 buf.pop();
             }
             return Ok(Next::Data(buf));
+        }
+    }
+}
+
+const MCP_HELP: &str = "libellus-mcp: stdio MCP server for Libellus (JSON-RPC 2.0 over stdin/stdout)\n\nUSAGE\n  libellus-mcp                start the stdio MCP server\n  libellus-mcp --help | -h    show this help text and exit\n  libellus-mcp --version | -V show server version and exit\n";
+
+/// Entry point for the `libellus-mcp` binary: handles `--help`/`-h` and
+/// `--version`/`-V`, rejects unexpected arguments with exit code 2, and
+/// only enters `serve` when invoked with no arguments.
+pub fn run_cli(server: &Server, args: &[String]) -> i32 {
+    match args {
+        [] => serve(server),
+        [arg] if matches!(arg.as_str(), "--help" | "-h") => write_stdout(MCP_HELP),
+        [arg] if matches!(arg.as_str(), "--version" | "-V") => write_stdout(&format!(
+            "{{\"name\":\"{}-mcp\",\"version\":\"{}\"}}\n",
+            server.name, server.version
+        )),
+        [first, extra, ..] if matches!(first.as_str(), "--help" | "-h" | "--version" | "-V") => {
+            eprintln!(
+                "error: {}-mcp {first} takes no extra arguments, got \"{}\"",
+                server.name,
+                crate::fsx::clip(extra, 60)
+            );
+            2
+        }
+        [arg, ..] => {
+            eprintln!(
+                "error: {}-mcp takes no arguments (use --help or --version), got \"{}\"",
+                server.name,
+                crate::fsx::clip(arg, 60)
+            );
+            2
+        }
+    }
+}
+
+fn write_stdout(text: &str) -> i32 {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
+        Ok(()) => 0,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => 0,
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
         }
     }
 }
@@ -81,8 +132,8 @@ pub fn serve(server: &Server) -> i32 {
     loop {
         let reply = match read_line(&mut input) {
             Ok(Next::Eof) => return 0,
-            Ok(Next::TooLong) => Some(rpc_error(
-                &Value::Null,
+            Ok(Next::TooLong(id)) => Some(rpc_error(
+                &id.unwrap_or(Value::Null),
                 -32600,
                 &format!("line longer than {MAX_LINE} bytes"),
             )),
@@ -245,6 +296,34 @@ fn list(server: &Server) -> Value {
     Value::obj(vec![("tools", Value::Array(tools))])
 }
 
+fn enabled_for(server: &Server, args: Option<&Value>) -> groups::Enabled {
+    let project = match args
+        .and_then(|a| a.get("project_root"))
+        .and_then(Value::as_str)
+    {
+        Some(raw) => {
+            let allow = args
+                .and_then(|a| a.get("allow_home_root"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            crate::store::project_dir_with(&crate::root_ctx::RootOpts {
+                project_root: Some(raw.to_string()),
+                allow_home_root: allow,
+            })
+        }
+        None => (server.project)(),
+    };
+    groups::enabled(server.tools, server.name, server.groups, project.as_deref())
+}
+
+const MCP_INTEGRITY_READ_TOOLS: &[&str] = &[
+    "libellus_ls",
+    "libellus_board",
+    "libellus_ledger",
+    "libellus_get",
+    "libellus_capsule_inoculation",
+];
+
 fn call(server: &Server, params: Option<&Value>) -> Result<Value, (i64, String)> {
     let Some(params) = params.filter(|p| matches!(p, Value::Object(_))) else {
         return Err((-32602, "params must be an object with a tool name".into()));
@@ -255,25 +334,35 @@ fn call(server: &Server, params: Option<&Value>) -> Result<Value, (i64, String)>
     let Some(tool) = server.tools.iter().find(|t| t.name == name) else {
         return Err((-32602, format!("unknown tool: {name}")));
     };
-    let enabled = enabled(server);
+    let raw_args = params.get("arguments");
+    let enabled = enabled_for(server, raw_args);
     if !enabled.tools.iter().any(|t| t.name == name) {
         return Ok(tool_result(Err(enabled.refusal(tool))));
     }
-    let args = params.get("arguments").cloned().unwrap_or(Value::Null);
+    let args = raw_args.cloned().unwrap_or(Value::Null);
     let args = crate::tool::fill_agent_default(tool, args);
     let outcome = tool.validate(&args).and_then(|a| {
-        match catch_unwind(AssertUnwindSafe(|| (tool.run)(&a))) {
+        let mut res = match catch_unwind(AssertUnwindSafe(|| (tool.run)(&a))) {
             Ok(r) => r,
             Err(_) => Err("internal error: the tool panicked; nothing was reported as done".into()),
+        };
+        if let Ok(ref mut val) = res {
+            if MCP_INTEGRITY_READ_TOOLS.contains(&tool.name) {
+                if let Ok(Some(store)) = crate::store::Store::find_with(&a.root_opts()) {
+                    let problems = crate::check::integrity_problems(&store);
+                    crate::check::attach_integrity_warnings(val, &problems);
+                }
+            }
         }
+        res
     });
     Ok(tool_result(outcome))
 }
 
 fn tool_result(outcome: Result<Value, String>) -> Value {
     let (text, is_error) = match outcome {
-        Ok(v) => (v.to_json(), false),
-        Err(e) => (e, true),
+        Ok(v) => (crate::privacy_guard::fence_mcp_output(&v.to_json()), false),
+        Err(e) => (crate::privacy_guard::fence_mcp_output(&e), true),
     };
     Value::obj(vec![
         (
@@ -297,6 +386,7 @@ fn rpc_ok(id: &Value, result: Value) -> String {
 }
 
 fn rpc_error(id: &Value, code: i64, message: &str) -> String {
+    let safe_msg = crate::privacy_guard::sanitize_markdown_fragment(message);
     Value::obj(vec![
         ("jsonrpc", Value::str("2.0")),
         ("id", id.clone()),
@@ -304,7 +394,7 @@ fn rpc_error(id: &Value, code: i64, message: &str) -> String {
             "error",
             Value::obj(vec![
                 ("code", Value::int(code)),
-                ("message", Value::str(message)),
+                ("message", Value::String(safe_msg)),
             ]),
         ),
     ])
@@ -321,7 +411,7 @@ mod tests {
         let mut data = vec![b'x'; MAX_LINE + 10];
         data.extend_from_slice(b"\n{}\n");
         let mut r = Cursor::new(data);
-        assert!(matches!(read_line(&mut r).unwrap(), Next::TooLong));
+        assert!(matches!(read_line(&mut r).unwrap(), Next::TooLong(None)));
         assert!(matches!(read_line(&mut r).unwrap(), Next::Data(b) if b == b"{}"));
         assert!(matches!(read_line(&mut r).unwrap(), Next::Eof));
     }

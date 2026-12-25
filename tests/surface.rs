@@ -12,8 +12,10 @@ use libellus::json::{self, Value};
 /// 1.6.0 raised it from 9,200 for stamps (ref, stamp, drifted, source): about
 /// 100 bytes. 1.9.0 raised it from 9,300 for what closes stale state: note
 /// lane and supersedes (single and batch), resolve lane and keep, plan
-/// replace: about 600 bytes.
-const TOOLS_BUDGET: usize = 9_900;
+/// replace: about 600 bytes. 1.11.0+ raised this to cover `libellus_capsule_inoculation`,
+/// 5 optional FailureCapsule inoculation fields, and shared standalone flags
+/// (`project_root`, `allow_home_root`, `verbose`, `max_bytes`).
+const TOOLS_BUDGET: usize = 13_500;
 /// Most bytes for the `instructions` string.
 const INSTRUCTIONS_BUDGET: usize = 600;
 
@@ -59,6 +61,7 @@ fn tool_definitions_stay_within_the_byte_budget() {
             "libellus_ls",
             "libellus_brief",
             "libellus_promote",
+            "libellus_capsule_inoculation",
             "libellus_spend",
             "libellus_ledger",
             "libellus_doctor",

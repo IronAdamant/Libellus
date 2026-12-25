@@ -43,6 +43,11 @@ const KEYS: &[&str] = &[
     "forbidden_dead_end",
     "guardrail",
     "target_scope",
+    "exit_code",
+    "source_location",
+    "root_error",
+    "defect_trigger_symptom",
+    "one_guardrail",
     "stamp",
 ];
 /// Largest note file we will read. A short note is far smaller than this.

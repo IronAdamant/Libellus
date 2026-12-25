@@ -370,8 +370,9 @@ fn the_brief_shows_what_is_blocked_and_on_what() {
 fn ready_answers_in_one_line() {
     let dir = project("r3-ready");
     let v = out_json(&cli(&dir, &["ready", "--json"]));
-    assert_eq!(v.get("state").and_then(Value::as_str), Some("missing"));
-    assert_eq!(v.get("ready").and_then(Value::as_bool), Some(true));
+    assert_eq!(v.get("health").and_then(Value::as_str), Some("UNINDEXED"));
+    assert_eq!(v.get("state").and_then(Value::as_str), Some("unindexed"));
+    assert_eq!(v.get("ready").and_then(Value::as_bool), Some(false));
     assert_eq!(
         v.get("summary").and_then(Value::as_str),
         Some("no store; the first write creates it")
@@ -473,7 +474,13 @@ fn read_only_tools_are_marked_and_the_others_are_not() {
             .and_then(Value::as_bool)
             == Some(true);
         // The brief is not read-only since round 6: it closes what expired.
-        let should = ["libellus_get", "libellus_ls", "libellus_board"].contains(&name);
+        let should = [
+            "libellus_get",
+            "libellus_ls",
+            "libellus_board",
+            "libellus_capsule_inoculation",
+        ]
+        .contains(&name);
         assert_eq!(marked, should, "{name}");
     }
 }

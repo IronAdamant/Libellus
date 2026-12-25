@@ -1,13 +1,15 @@
 //! Cache of ledger totals beside `ledger.jsonl`.
 //!
-//! The ledger file is the record. `ledger.meta` only lets `spend` skip a
-//! parse when the file length and the last line still match. A hand edit
-//! that keeps both is not seen until `brief`, `ledger` or `check` reads the
-//! file and rewrites this cache. A damaged cache is ignored, not an error.
+//! The ledger file is the record. `ledger.meta` lets `spend` skip re-parsing
+//! JSON lines only when the file length, trailing newline, and full-file
+//! SHA-256 digest all still match. Any mid-file byte flip or hand edit fails
+//! the digest check and falls back to full verification before appending.
+//! A damaged cache is ignored, not an error.
 
 use crate::fsx;
 use crate::json::{self, Value};
 use crate::ledger::{self, Entry, Totals};
+use crate::velum::crypto::Sha256;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -26,6 +28,8 @@ pub struct Cache {
     /// Agent totals are still valid.
     pub tasks_complete: bool,
     pub last_hash: u64,
+    /// Lowercase hex SHA-256 of the entire `ledger.jsonl` file.
+    pub sha256: String,
 }
 
 pub fn hash_bytes(data: &[u8]) -> u64 {
@@ -41,16 +45,56 @@ fn meta_path(ledger: &Path) -> std::path::PathBuf {
     ledger.with_file_name("ledger.meta")
 }
 
-/// The cache when it still describes this file, otherwise `None`.
-pub fn matching(ledger: &Path, len: u64) -> Result<Option<Cache>, String> {
+/// Stream the entire `ledger` file through SHA-256 and confirm its exact
+/// byte length and trailing newline. Returns `Ok(None)` if the length does
+/// not match or the file does not end on a line boundary.
+pub fn hash_file(path: &Path, expected_len: u64) -> Result<Option<(Sha256, String)>, String> {
+    if expected_len == 0 {
+        let hasher = Sha256::new();
+        let hex = hasher.clone().finalize_hex();
+        return Ok(Some((hasher, hex)));
+    }
+    let mut file = File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut total = 0u64;
+    let mut last_byte = 0u8;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+        last_byte = buf[n - 1];
+    }
+    if total != expected_len || last_byte != b'\n' {
+        return Ok(None);
+    }
+    let hex = hasher.clone().finalize_hex();
+    Ok(Some((hasher, hex)))
+}
+
+/// The cache and a live SHA-256 hasher positioned at the end of `ledger` when
+/// the file length, trailing newline, and full-file SHA-256 all match;
+/// otherwise `None`.
+pub fn matching(ledger: &Path, len: u64) -> Result<Option<(Cache, Sha256)>, String> {
     if len == 0 {
-        return Ok(Some(Cache {
-            len: 0,
-            totals: Totals::default(),
-            tasks: HashMap::new(),
-            tasks_complete: true,
-            last_hash: 0,
-        }));
+        let hasher = Sha256::new();
+        let sha256 = hasher.clone().finalize_hex();
+        return Ok(Some((
+            Cache {
+                len: 0,
+                totals: Totals::default(),
+                tasks: HashMap::new(),
+                tasks_complete: true,
+                last_hash: 0,
+                sha256,
+            },
+            hasher,
+        )));
     }
     let Some(cache) = load(&meta_path(ledger)) else {
         return Ok(None);
@@ -58,8 +102,14 @@ pub fn matching(ledger: &Path, len: u64) -> Result<Option<Cache>, String> {
     if cache.len != len {
         return Ok(None);
     }
+    let Some((hasher, actual_sha)) = hash_file(ledger, len)? else {
+        return Ok(None);
+    };
+    if actual_sha != cache.sha256 {
+        return Ok(None);
+    }
     match tail_hash(ledger, len)? {
-        Some(hash) if hash == cache.last_hash => Ok(Some(cache)),
+        Some(hash) if hash == cache.last_hash => Ok(Some((cache, hasher))),
         _ => Ok(None),
     }
 }
@@ -72,6 +122,9 @@ pub fn store_entries(ledger: &Path, entries: &[Entry]) -> Result<(), String> {
         _ => return Ok(()),
     };
     let Some(last_hash) = tail_hash(ledger, len)? else {
+        return Ok(());
+    };
+    let Some((_, sha256)) = hash_file(ledger, len)? else {
         return Ok(());
     };
     let mut totals = Totals::default();
@@ -92,6 +145,7 @@ pub fn store_entries(ledger: &Path, entries: &[Entry]) -> Result<(), String> {
             tasks,
             tasks_complete,
             last_hash,
+            sha256,
         },
     )
 }
@@ -115,6 +169,7 @@ pub fn save(ledger: &Path, cache: &Cache) -> Result<(), String> {
     let body = Value::obj(vec![
         ("len", Value::uint(cache.len)),
         ("last", Value::uint(cache.last_hash)),
+        ("sha256", Value::str(&cache.sha256)),
         ("tasks_complete", Value::Bool(cache.tasks_complete)),
         ("entries", Value::uint(cache.totals.entries)),
         ("tokens_in", Value::uint(cache.totals.tokens_in)),
@@ -149,6 +204,10 @@ fn load(path: &Path) -> Option<Cache> {
     let totals = totals_of(&value)?;
     let len = value.get("len")?.as_u64()?;
     let last_hash = value.get("last")?.as_u64()?;
+    let sha256 = value.get("sha256")?.as_str()?.to_string();
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let tasks_complete = value
         .get("tasks_complete")
         .and_then(Value::as_bool)
@@ -167,6 +226,7 @@ fn load(path: &Path) -> Option<Cache> {
         tasks,
         tasks_complete,
         last_hash,
+        sha256,
     })
 }
 

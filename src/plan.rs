@@ -153,10 +153,16 @@ impl Engine {
     }
 
     pub fn add(&mut self, a: &Add) -> Result<String, String> {
-        board::validate_title(a.title)?;
-        if let Some(w) = a.waits_on.filter(|w| !w.is_empty()) {
-            note::validate_outcome(w).map_err(|e| e.replacen("outcome", "waits_on", 1))?;
-        }
+        let title_red = crate::privacy_guard::redact_text(a.title, "title")?;
+        board::validate_title(&title_red)?;
+        let waits_red = match a.waits_on.filter(|w| !w.is_empty()) {
+            Some(w) => {
+                let red = crate::privacy_guard::redact_text(w, "waits_on")?;
+                note::validate_outcome(&red).map_err(|e| e.replacen("outcome", "waits_on", 1))?;
+                Some(red)
+            }
+            None => None,
+        };
         let edges = match &a.edges {
             Some(raw) => board::parse_edges(raw, a.id)?,
             None => Vec::new(),
@@ -196,7 +202,7 @@ impl Engine {
             None => {
                 let mut n = 1;
                 loop {
-                    let cand = fsx::slug_from(a.title, n, "task");
+                    let cand = fsx::slug_from(&title_red, n, "task");
                     if !self.board.tasks.contains_key(&cand) {
                         break cand;
                     }
@@ -210,7 +216,7 @@ impl Engine {
                 bad.kind
             ));
         }
-        if let Some(w) = a.waits_on.filter(|w| !w.is_empty()) {
+        if let Some(w) = waits_red.as_deref() {
             if w == id {
                 return Err(format!("task \"{id}\" cannot wait on itself"));
             }
@@ -226,7 +232,7 @@ impl Engine {
         let closed = !is_open(status);
         let t = Task {
             id: id.clone(),
-            title: a.title.to_string(),
+            title: title_red,
             status: status.to_string(),
             parent: parent.clone(),
             owner,
@@ -237,7 +243,7 @@ impl Engine {
             closed: closed.then(|| self.now.clone()),
             closed_by: closed.then(|| self.agent.clone()),
             outcome: None,
-            waits_on: a.waits_on.filter(|w| !w.is_empty()).map(String::from),
+            waits_on: waits_red,
             edges,
             bad_edges: Vec::new(),
             raw_edges_line: None,
@@ -283,24 +289,35 @@ impl Engine {
                 ));
             }
         }
-        if let Some(title) = s.title {
-            board::validate_title(title)?;
-        }
+        let title_red = match s.title {
+            Some(title) => {
+                let red = crate::privacy_guard::redact_text(title, "title")?;
+                board::validate_title(&red)?;
+                Some(red)
+            }
+            None => None,
+        };
         if let Some(owner) = s.owner {
             board::check_agent(owner, "owner")?;
         }
-        if let Some(o) = s.outcome {
-            if !o.is_empty() {
-                note::validate_outcome(o)?;
+        let outcome_red = match s.outcome {
+            Some("") => Some(String::new()),
+            Some(o) => {
+                let red = crate::privacy_guard::redact_text(o, "outcome")?;
+                note::validate_outcome(&red)?;
+                Some(red)
             }
-        }
-        if let Some(w) = s.waits_on {
-            if !w.is_empty() {
-                note::validate_outcome(w).map_err(|e| e.replacen("outcome", "waits_on", 1))?;
-                if w == id {
+            None => None,
+        };
+        let waits_red = match s.waits_on {
+            Some("") => Some(String::new()),
+            Some(w) => {
+                let red = crate::privacy_guard::redact_text(w, "waits_on")?;
+                note::validate_outcome(&red).map_err(|e| e.replacen("outcome", "waits_on", 1))?;
+                if red == id {
                     return Err(format!("task \"{id}\" cannot wait on itself"));
                 }
-                if let Some(edge) = board::parse_typed_waits_on(w) {
+                if let Some(edge) = board::parse_typed_waits_on(&red) {
                     if edge.target == id {
                         return Err(format!(
                             "task \"{id}\" cannot have a {} edge to itself",
@@ -308,20 +325,33 @@ impl Engine {
                         ));
                     }
                 }
+                Some(red)
             }
-        }
+            None => None,
+        };
         let parsed_edges = match &s.edges {
             Some(raw) => Some(board::parse_edges(raw, Some(&id))?),
             None => None,
         };
-        if let Some(ev) = &s.evidence {
-            if let Some(bad) = ev.iter().find(|p| !note::valid_pointer(p)) {
-                return Err(format!(
-                    "bad evidence pointer \"{}\": use tool:reference with no spaces, commas or brackets",
-                    fsx::clip(bad, 60)
-                ));
+        let evidence_red = match &s.evidence {
+            Some(ev) => {
+                let mut seen: Vec<String> = Vec::with_capacity(ev.len());
+                for p in ev {
+                    let safe = crate::privacy_guard::redact_evidence_pointer(p)?;
+                    if !note::valid_pointer(&safe) {
+                        return Err(format!(
+                            "bad evidence pointer \"{}\": use tool:reference with no spaces, commas or brackets",
+                            fsx::clip(&safe, 60)
+                        ));
+                    }
+                    if !seen.contains(&safe) {
+                        seen.push(safe);
+                    }
+                }
+                Some(seen)
             }
-        }
+            None => None,
+        };
         if let Some(status) = s.status {
             if !board::STATUSES.contains(&status) {
                 return Err(format!(
@@ -337,17 +367,17 @@ impl Engine {
         }
         {
             let t = self.board.tasks.get_mut(&id).expect("checked above");
-            if let Some(title) = s.title {
-                t.title = title.to_string();
+            if let Some(title) = title_red {
+                t.title = title;
             }
             if let Some(owner) = s.owner {
                 t.owner = owner.to_string();
             }
-            if let Some(o) = s.outcome {
-                t.outcome = (!o.is_empty()).then(|| o.to_string());
+            if let Some(o) = outcome_red {
+                t.outcome = (!o.is_empty()).then_some(o);
             }
-            if let Some(w) = s.waits_on {
-                t.waits_on = (!w.is_empty()).then(|| w.to_string());
+            if let Some(w) = waits_red {
+                t.waits_on = (!w.is_empty()).then_some(w);
             }
             if let Some(edges) = parsed_edges {
                 t.edges = edges;
@@ -358,14 +388,8 @@ impl Engine {
                 // Stalled by expiry: any status given answers "still doing?".
                 t.stalled = None;
             }
-            if let Some(ev) = &s.evidence {
-                let mut seen: Vec<String> = Vec::new();
-                for p in ev {
-                    if !seen.contains(p) {
-                        seen.push(p.clone());
-                    }
-                }
-                t.evidence = seen;
+            if let Some(ev) = evidence_red {
+                t.evidence = ev;
             }
         }
         if let Some(status) = s.status {
@@ -957,7 +981,7 @@ fn op_label(op: &Value) -> String {
 }
 
 pub fn run(a: &Args) -> Result<Value, String> {
-    let (store, created) = Store::open_or_create()?;
+    let (store, created) = Store::open_or_create_with(&a.root_opts())?;
     let reply = run_in(&store, a);
     crate::store::say_created(reply, &store, created)
 }

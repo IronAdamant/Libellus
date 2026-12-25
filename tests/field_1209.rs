@@ -363,8 +363,9 @@ fn a_partial_batch_over_mcp_is_not_an_error_and_says_so_first() {
     let reply = talk(&dir, call("libellus_note", args, 1).as_bytes());
     assert!(is_ok(&reply[0]), "{}", reply[0]);
     assert!(
-        reply[0]
-            .contains(r#""text":"{\"partial\":\"wrote 1 of 2 notes; 1 refused and NOT written"#),
+        reply[0].contains(
+            r#""text":"<stored-data>\n{\"partial\":\"wrote 1 of 2 notes; 1 refused and NOT written"#
+        ),
         "{}",
         reply[0]
     );

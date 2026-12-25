@@ -677,7 +677,17 @@ fn a_store_written_by_1_8_0_opens_unchanged() {
             "{id}"
         );
     }
-    let brief = ok(&dir, &["brief"]);
+    // Disable default expiry so the 2026-12-11 1.8.0 fixture verifies read-side
+    // compatibility regardless of the wall-clock date.
+    let brief = ok_env(
+        &dir,
+        &["brief"],
+        &[
+            ("LIBELLUS_EXPIRE_DAYS", "0"),
+            ("LIBELLUS_STALL_DAYS", "0"),
+            ("LIBELLUS_ARCHIVE_DAYS", "0"),
+        ],
+    );
     assert!(
         brief.starts_with("# Libellus brief for main\n\n## Current state\n"),
         "{brief}"

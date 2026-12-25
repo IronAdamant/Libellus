@@ -1,104 +1,156 @@
-//! `libellus ready [--json]`: one line saying whether the store is set up.
-//! Reads counters only; never writes.
+//! `libellus ready [--json] [--project-root PATH] [--allow-home-root]`:
+//! reports store readiness using the canonical 5-state `velum::health::HealthState`
+//! (`UNINDEXED | INDEXING | READY_EMPTY | READY | ERROR`) and `ReadyEnvelope`.
+//!
+//! Reads counters only; never writes or creates `.libellus/`. A missing store
+//! reports `UNINDEXED` (`ready: false`), an empty initialized store reports
+//! `READY_EMPTY` (`ready: true`), a populated store reports `READY`, and damaged
+//! stores or refused `$HOME` / filesystem roots report `ERROR` and exit non-zero.
 
-use crate::board;
 use crate::json::Value;
+use crate::root_ctx::RootOpts;
 use crate::store::Store;
+use crate::tool::{Kind, Param};
+use crate::velum::health::{HealthState, ReadyEnvelope};
 use crate::VERSION;
 
+const READY_PARAMS: &[Param] = &[
+    Param {
+        name: "json",
+        kind: Kind::Bool,
+        required: false,
+        doc: "",
+        choices: &[],
+    },
+    Param {
+        name: "project_root",
+        kind: Kind::Str,
+        required: false,
+        doc: "",
+        choices: &[],
+    },
+    Param {
+        name: "allow_home_root",
+        kind: Kind::Bool,
+        required: false,
+        doc: "",
+        choices: &[],
+    },
+];
+
 pub fn run(argv: &[String]) -> i32 {
-    let mut json = false;
-    for a in argv {
-        match a.as_str() {
-            "--json" => json = true,
-            other => {
-                eprintln!(
-                    "error: ready takes only --json, got \"{}\"",
-                    crate::fsx::clip(other, 40)
-                );
-                return 2;
-            }
+    let parsed = match crate::cli::parse_flags(READY_PARAMS, argv) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e} (ready takes --json, --project-root, --allow-home-root)");
+            return 2;
         }
-    }
-    let (state, summary) = answer();
-    let ready = state == "ready" || state == "missing";
+    };
+    let json = parsed.get("json").and_then(Value::as_bool) == Some(true);
+    let opts = RootOpts {
+        project_root: parsed
+            .get("project_root")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        allow_home_root: parsed
+            .get("allow_home_root")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+    let (envelope, exit_code, root_err) = probe(&opts);
     if json {
-        let line = Value::obj(vec![
-            ("tool", Value::str("libellus")),
-            ("version", Value::str(VERSION)),
-            ("ready", Value::Bool(ready)),
-            ("state", Value::str(state)),
-            ("summary", Value::String(crate::fsx::clip(&summary, 159))),
-            ("fix", Value::Null),
-        ])
-        .to_json();
-        println!("{line}");
+        println!("{}", envelope.to_json_string());
+        if let Some(err) = root_err {
+            eprintln!("error: {err}");
+        }
+    } else if let Some(err) = root_err {
+        eprintln!("error: {err}");
     } else {
-        println!("{summary}");
+        println!("{}", envelope.summary);
     }
-    0
+    exit_code
 }
 
-/// The state and the one line of facts.
-fn answer() -> (&'static str, String) {
-    let store = match Store::find() {
+/// Probes store health without writing anything. Returns `(ReadyEnvelope, exit_code, root_err)`.
+pub fn probe(opts: &RootOpts) -> (ReadyEnvelope, i32, Option<String>) {
+    if let Err(e) = crate::root_ctx::resolve(opts) {
+        let env = ReadyEnvelope::new(
+            "libellus",
+            VERSION,
+            HealthState::Error,
+            crate::fsx::clip(&e, 159),
+        )
+        .with_state("error")
+        .with_fix("pass --project-root <git-repo> or --allow-home-root");
+        return (env, 1, Some(e));
+    }
+    let store = match Store::find_with(opts) {
         Ok(Some(s)) => s,
-        Ok(None) => return ("missing", "no store; the first write creates it".into()),
-        Err(e) => return ("damaged", e),
-    };
-    let notes = count_notes(&store);
-    let open = match board::load(&store) {
-        Ok(b) => b
-            .tasks
-            .values()
-            .filter(|t| board::is_open(&t.status))
-            .count(),
-        Err(e) => return ("damaged", format!("board: {e}")),
-    };
-    let reading = match crate::meter::load(&store) {
-        Ok(r) => r
-            .last()
-            .map(|r| format!("{} {}% at {}", r.limit, r.percent, &r.ts[11..16]))
-            .unwrap_or_else(|| "no meter reading".into()),
-        Err(e) => return ("damaged", e),
-    };
-    (
-        "ready",
-        format!("{notes} notes, {open} open board items, latest reading: {reading}"),
-    )
-}
-
-/// Every note file of every agent, in folders too (an id such as `a/b` is
-/// `a/b.md`). Counts names only; a link is not followed.
-fn count_notes(store: &Store) -> usize {
-    store
-        .agents()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|agent| store.notes_dir(agent).ok())
-        .map(|dir| count_md(&dir, 0))
-        .sum()
-}
-
-fn count_md(dir: &std::path::Path, depth: usize) -> usize {
-    // An id has at most a few parts; a deeper tree is not a note tree.
-    if depth > 8 {
-        return 0;
-    }
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut n = 0;
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
-            continue;
+        Ok(None) => {
+            let env = ReadyEnvelope::new(
+                "libellus",
+                VERSION,
+                HealthState::Unindexed,
+                "no store; the first write creates it",
+            )
+            .with_fix("run `libellus init` or write a first note");
+            return (env, 0, None);
         }
-        match e.file_type() {
-            Ok(t) if t.is_dir() => n += count_md(&e.path(), depth + 1),
-            Ok(t) if t.is_file() && name.ends_with(".md") => n += 1,
-            _ => {}
+        Err(e) => {
+            let env = ReadyEnvelope::new(
+                "libellus",
+                VERSION,
+                HealthState::Error,
+                crate::fsx::clip(&e, 159),
+            )
+            .with_state("damaged")
+            .with_fix("run `libellus check` or `libellus doctor` to inspect the store");
+            return (env, 1, None);
         }
+    };
+    let scan = match crate::check::scan(&store) {
+        Ok(s) => s,
+        Err(e) => {
+            let env = ReadyEnvelope::new(
+                "libellus",
+                VERSION,
+                HealthState::Error,
+                crate::fsx::clip(&e, 159),
+            )
+            .with_state("damaged")
+            .with_fix("run `libellus check` to inspect damaged store files");
+            return (env, 1, None);
+        }
+    };
+    if let Some(first_problem) = scan.problems.first() {
+        let env = ReadyEnvelope::new(
+            "libellus",
+            VERSION,
+            HealthState::Error,
+            crate::fsx::clip(first_problem, 159),
+        )
+        .with_state("damaged")
+        .with_fix("run `libellus check` to inspect damaged store files");
+        return (env, 1, None);
     }
-    n
+    let reading_str = scan
+        .latest_reading
+        .unwrap_or_else(|| "no meter reading".into());
+    let populated = scan.notes_total > 0
+        || scan.board_tasks > 0
+        || scan.archived_projects > 0
+        || scan.readings_count > 0
+        || scan.ledger_entries_total > 0
+        || scan.outcomes_count > 0;
+    let health = if populated {
+        HealthState::Ready
+    } else {
+        HealthState::ReadyEmpty
+    };
+    let summary = format!(
+        "{} notes, {} open board items, latest reading: {reading_str}",
+        scan.notes_total, scan.open_board_tasks
+    );
+    let env = ReadyEnvelope::new("libellus", VERSION, health, crate::fsx::clip(&summary, 159));
+    (env, 0, None)
 }

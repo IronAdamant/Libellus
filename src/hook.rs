@@ -232,21 +232,30 @@ fn output(event: &str, text: &str) -> String {
     format!("{}\n", v.to_json())
 }
 
-fn brief_text(agent: &str) -> Result<String, String> {
+fn brief_text_with(agent: &str, root_opts: &crate::root_ctx::RootOpts) -> Result<String, String> {
     // A project that has not used Libellus yet gets no injected text.
-    if crate::store::Store::find()?.is_none() {
+    if crate::store::Store::find_with(root_opts)?.is_none() {
         return Err("no .libellus store here yet; nothing to brief".into());
     }
     let tool = crate::tools::TOOLS
         .iter()
         .find(|t| t.name == "libellus_brief")
         .ok_or("no brief tool")?;
-    let args = tool.validate(&Value::obj(vec![("agent", Value::str(agent))]))?;
+    let mut pairs = vec![("agent", Value::str(agent))];
+    if let Some(pr) = root_opts.project_root.as_deref() {
+        pairs.push(("project_root", Value::str(pr)));
+    }
+    if root_opts.allow_home_root {
+        pairs.push(("allow_home_root", Value::Bool(true)));
+    }
+    let args = tool.validate(&Value::obj(pairs))?;
     let v = (tool.run)(&args)?;
-    Ok(v.get("text")
+    let raw = v
+        .get("text")
         .and_then(Value::as_str)
         .unwrap_or("")
-        .to_string())
+        .to_string();
+    Ok(crate::privacy_guard::fence_hook_brief(&raw))
 }
 
 fn agy_output(text: &str) -> String {
@@ -260,26 +269,65 @@ fn agy_output(text: &str) -> String {
     format!("{}\n", v.to_json())
 }
 
-fn apply_agy_cwd(stdin: &str) -> bool {
+enum AgyWorkspace {
+    /// Stdin was not an AGY payload and `--host` was not `agy`.
+    NotAgy,
+    /// AGY payload had no `cwd` and no `workspacePaths`.
+    NoPaths,
+    /// Resolved a valid non-`$HOME`, non-fs-root workspace directory.
+    Resolved(std::path::PathBuf),
+    /// AGY supplied `cwd`/`workspacePaths`, and EVERY supplied path was refused
+    /// (e.g. `$HOME`, filesystem root, or ADS) — must NOT fall back to inherited
+    /// CWD or `LIBELLUS_DIR` to avoid cross-repo brief leakage.
+    Refused,
+}
+
+fn resolve_agy_workspace(stdin: &str) -> AgyWorkspace {
     let Ok(doc) = json::parse(stdin.trim()) else {
-        return false;
+        return AgyWorkspace::NotAgy;
     };
     let is_agy = doc.get("hookEventName").is_some() || doc.get("conversationId").is_some();
-    if let Some(cwd) = doc
+    let cwd = doc
         .get("cwd")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            doc.get("workspacePaths")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(Value::as_str)
+        .map(std::path::Path::new);
+    let workspaces: Vec<&str> = doc
+        .get("workspacePaths")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
+                .collect()
         })
-    {
-        let _ = std::env::set_current_dir(cwd);
+        .unwrap_or_default();
+    if cwd.is_none() && workspaces.is_empty() {
+        return if is_agy {
+            AgyWorkspace::NoPaths
+        } else {
+            AgyWorkspace::NotAgy
+        };
     }
-    is_agy
+    if let Ok(root) = crate::velum::root::select_workspace_root(cwd, &workspaces, false) {
+        return AgyWorkspace::Resolved(root);
+    }
+    // Non-git workspace fallback: pick first non-$HOME/non-root existing candidate.
+    for cand in cwd
+        .into_iter()
+        .chain(workspaces.iter().map(std::path::Path::new))
+    {
+        if let Ok(clean) = crate::velum::root::validate_root_path(cand, false) {
+            let resolved = std::fs::canonicalize(&clean)
+                .map(|c| crate::velum::root::strip_verbatim_prefix(&c))
+                .unwrap_or(clean);
+            if crate::velum::root::validate_root_path(&resolved, false).is_ok() && resolved.is_dir()
+            {
+                return AgyWorkspace::Resolved(resolved);
+            }
+        }
+    }
+    AgyWorkspace::Refused
 }
 
 /// What a hook-run prints, from its arguments and the hook's stdin. `Err`
@@ -299,16 +347,31 @@ pub fn hook_output(argv: &[String], stdin: &str) -> Result<String, String> {
             if host != "claude" && host != "agy" {
                 return Err(format!("unknown host \"{host}\" (use claude or agy)"));
             }
-            let agy = host == "agy" || apply_agy_cwd(stdin);
-            if host == "agy" {
-                apply_agy_cwd(stdin);
-            }
+            let ws = resolve_agy_workspace(stdin);
+            let agy = host == "agy" || !matches!(ws, AgyWorkspace::NotAgy);
+            let root_opts = match ws {
+                AgyWorkspace::Resolved(path) => crate::root_ctx::RootOpts {
+                    project_root: Some(path.display().to_string()),
+                    allow_home_root: false,
+                },
+                AgyWorkspace::Refused => {
+                    // Fail closed: emit empty AGY protojson with zero cross-repo or $HOME leak.
+                    return if agy {
+                        Ok("{}\n".to_string())
+                    } else {
+                        Err("refusing home or filesystem-root workspace in hook stdin".into())
+                    };
+                }
+                AgyWorkspace::NoPaths | AgyWorkspace::NotAgy => {
+                    crate::root_ctx::RootOpts::default()
+                }
+            };
             let agent = match parsed.get("agent").and_then(Value::as_str) {
                 Some(a) => a.to_string(),
                 None => env_agent().ok_or("hook-run session-start needs --agent")?,
             };
             check_agent(&agent)?;
-            match brief_text(&agent) {
+            match brief_text_with(&agent, &root_opts) {
                 Ok(text) if agy => Ok(agy_output(&text)),
                 Ok(text) => Ok(output("SessionStart", &text)),
                 Err(_) if agy => Ok("{}\n".to_string()),
@@ -336,7 +399,7 @@ pub fn hook_output(argv: &[String], stdin: &str) -> Result<String, String> {
             let head = format!(
                 "Your Libellus agent name is {name}. Pass agent \"{name}\" to every libellus_* call, unless the prompt that started you names another Libellus agent (such as sub-2); then use that name and call libellus_brief with it first. Tasks for you are on the shared board: libellus_board, and tick them off with libellus_plan.\n\n"
             );
-            let brief = brief_text(&name)?;
+            let brief = brief_text_with(&name, &crate::root_ctx::RootOpts::default())?;
             Ok(output("SubagentStart", &format!("{head}{brief}")))
         }
         other => Err(format!(

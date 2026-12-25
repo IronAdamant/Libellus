@@ -25,8 +25,9 @@ pub const NEXT_ROLES: &[&str] = &["builder", "runner", "debugger", "coordinator"
 pub const MAX_COMMAND_CHARS: usize = 240;
 pub const MAX_ERROR_CHARS: usize = 200;
 pub const MAX_FACT_CHARS: usize = 240;
-/// Maximum serialized capsule lines (10 single-line fields + 2 `---` delimiters).
-pub const MAX_CAPSULE_LINES: usize = 12;
+/// Maximum serialized capsule lines (up to 15 single-line fields + 2 `---` delimiters;
+/// existing 10-field capsules remain strictly <= 12 lines).
+pub const MAX_CAPSULE_LINES: usize = 17;
 
 /// All frontmatter keys belonging to a `FailureCapsule`, in canonical output order.
 pub const FRONTMATTER_KEYS: &[&str] = &[
@@ -40,6 +41,11 @@ pub const FRONTMATTER_KEYS: &[&str] = &[
     "forbidden_dead_end",
     "guardrail",
     "target_scope",
+    "exit_code",
+    "source_location",
+    "root_error",
+    "defect_trigger_symptom",
+    "one_guardrail",
 ];
 
 /// Structured failure handoff attached to a `kind: dead-end` note.
@@ -55,6 +61,11 @@ pub struct FailureCapsule {
     pub forbidden_dead_end: Option<String>,
     pub guardrail: Option<String>,
     pub target_scope: Vec<String>,
+    pub exit_code: Option<i32>,
+    pub source_location: Option<String>,
+    pub root_error: Option<String>,
+    pub defect_trigger_symptom: Option<String>,
+    pub one_guardrail: Option<String>,
 }
 
 impl FailureCapsule {
@@ -80,20 +91,28 @@ impl FailureCapsule {
                 "brief_attribution_checked must be true before recording a failure capsule".into(),
             );
         }
-        if let Some(cmd) = &self.failing_command {
-            validate_single_line("failing_command", cmd, MAX_COMMAND_CHARS)?;
-        }
-        if let Some(sig) = &self.error_signature {
-            validate_single_line("error_signature", sig, MAX_ERROR_CHARS)?;
-        }
-        if let Some(fact) = &self.causal_fact {
-            validate_single_line("causal_fact", fact, MAX_FACT_CHARS)?;
-        }
-        if let Some(dead) = &self.forbidden_dead_end {
-            validate_single_line("forbidden_dead_end", dead, MAX_FACT_CHARS)?;
-        }
-        if let Some(guard) = &self.guardrail {
-            validate_single_line("guardrail", guard, MAX_FACT_CHARS)?;
+        for (label, val, cap) in [
+            ("failing_command", &self.failing_command, MAX_COMMAND_CHARS),
+            ("error_signature", &self.error_signature, MAX_ERROR_CHARS),
+            ("causal_fact", &self.causal_fact, MAX_FACT_CHARS),
+            (
+                "forbidden_dead_end",
+                &self.forbidden_dead_end,
+                MAX_FACT_CHARS,
+            ),
+            ("guardrail", &self.guardrail, MAX_FACT_CHARS),
+            ("source_location", &self.source_location, MAX_COMMAND_CHARS),
+            ("root_error", &self.root_error, MAX_ERROR_CHARS),
+            (
+                "defect_trigger_symptom",
+                &self.defect_trigger_symptom,
+                MAX_FACT_CHARS,
+            ),
+            ("one_guardrail", &self.one_guardrail, MAX_FACT_CHARS),
+        ] {
+            if let Some(s) = val {
+                validate_single_line(label, s, cap)?;
+            }
         }
         for path in &self.target_scope {
             validate_scope_path(path)?;
@@ -119,26 +138,35 @@ impl FailureCapsule {
                 ),
             ),
         ];
-        if let Some(v) = &self.failing_command {
-            fm.push(("failing_command", format!("failing_command: {v}\n")));
-        }
-        if let Some(v) = &self.error_signature {
-            fm.push(("error_signature", format!("error_signature: {v}\n")));
-        }
-        if let Some(v) = &self.causal_fact {
-            fm.push(("causal_fact", format!("causal_fact: {v}\n")));
-        }
-        if let Some(v) = &self.forbidden_dead_end {
-            fm.push(("forbidden_dead_end", format!("forbidden_dead_end: {v}\n")));
-        }
-        if let Some(v) = &self.guardrail {
-            fm.push(("guardrail", format!("guardrail: {v}\n")));
+        for (k, val) in [
+            ("failing_command", &self.failing_command),
+            ("error_signature", &self.error_signature),
+            ("causal_fact", &self.causal_fact),
+            ("forbidden_dead_end", &self.forbidden_dead_end),
+            ("guardrail", &self.guardrail),
+        ] {
+            if let Some(v) = val {
+                fm.push((k, format!("{k}: {v}\n")));
+            }
         }
         if !self.target_scope.is_empty() {
             fm.push((
                 "target_scope",
                 format!("target_scope: [{}]\n", self.target_scope.join(", ")),
             ));
+        }
+        if let Some(code) = self.exit_code {
+            fm.push(("exit_code", format!("exit_code: {code}\n")));
+        }
+        for (k, val) in [
+            ("source_location", &self.source_location),
+            ("root_error", &self.root_error),
+            ("defect_trigger_symptom", &self.defect_trigger_symptom),
+            ("one_guardrail", &self.one_guardrail),
+        ] {
+            if let Some(v) = val {
+                fm.push((k, format!("{k}: {v}\n")));
+            }
         }
         fm
     }
@@ -184,6 +212,15 @@ impl FailureCapsule {
             }
         };
         let opt = |k: &str| get(k).filter(|v| !v.is_empty());
+        let exit_code = match opt("exit_code") {
+            None => None,
+            Some(raw) => Some(raw.parse::<i32>().map_err(|_| {
+                format!(
+                    "exit_code \"{}\" must be a 32-bit integer",
+                    fsx::clip(&raw, 40)
+                )
+            })?),
+        };
         let target_scope = dedupe_scope(list("target_scope")?)?;
         let capsule = FailureCapsule {
             attempt,
@@ -196,6 +233,11 @@ impl FailureCapsule {
             forbidden_dead_end: opt("forbidden_dead_end"),
             guardrail: opt("guardrail"),
             target_scope,
+            exit_code,
+            source_location: opt("source_location"),
+            root_error: opt("root_error"),
+            defect_trigger_symptom: opt("defect_trigger_symptom"),
+            one_guardrail: opt("one_guardrail"),
         };
         capsule.validate()?;
         Ok(Some(capsule))
@@ -267,6 +309,20 @@ impl FailureCapsule {
                 ));
             }
         };
+        let exit_code = match v.get("exit_code") {
+            None | Some(Value::Null) => None,
+            Some(x) => {
+                let n = x.as_i64().ok_or_else(|| {
+                    format!(
+                        "capsule.exit_code must be an integer, got {}",
+                        x.type_name()
+                    )
+                })?;
+                let code = i32::try_from(n)
+                    .map_err(|_| format!("capsule.exit_code {n} is out of 32-bit range"))?;
+                Some(code)
+            }
+        };
         let capsule = FailureCapsule {
             attempt: req_str("attempt")?,
             failure_class: req_str("failure_class")?,
@@ -278,6 +334,11 @@ impl FailureCapsule {
             forbidden_dead_end: opt_str("forbidden_dead_end")?,
             guardrail: opt_str("guardrail")?,
             target_scope,
+            exit_code,
+            source_location: opt_str("source_location")?,
+            root_error: opt_str("root_error")?,
+            defect_trigger_symptom: opt_str("defect_trigger_symptom")?,
+            one_guardrail: opt_str("one_guardrail")?,
         };
         capsule.validate()?;
         Ok(capsule)
@@ -294,26 +355,35 @@ impl FailureCapsule {
                 Value::Bool(self.brief_attribution_checked),
             ),
         ];
-        if let Some(v) = &self.failing_command {
-            p.push(("failing_command", Value::str(v)));
-        }
-        if let Some(v) = &self.error_signature {
-            p.push(("error_signature", Value::str(v)));
-        }
-        if let Some(v) = &self.causal_fact {
-            p.push(("causal_fact", Value::str(v)));
-        }
-        if let Some(v) = &self.forbidden_dead_end {
-            p.push(("forbidden_dead_end", Value::str(v)));
-        }
-        if let Some(v) = &self.guardrail {
-            p.push(("guardrail", Value::str(v)));
+        for (k, val) in [
+            ("failing_command", &self.failing_command),
+            ("error_signature", &self.error_signature),
+            ("causal_fact", &self.causal_fact),
+            ("forbidden_dead_end", &self.forbidden_dead_end),
+            ("guardrail", &self.guardrail),
+        ] {
+            if let Some(v) = val {
+                p.push((k, Value::str(v)));
+            }
         }
         if !self.target_scope.is_empty() {
             p.push((
                 "target_scope",
                 Value::Array(self.target_scope.iter().map(Value::str).collect()),
             ));
+        }
+        if let Some(code) = self.exit_code {
+            p.push(("exit_code", Value::int(i64::from(code))));
+        }
+        for (k, val) in [
+            ("source_location", &self.source_location),
+            ("root_error", &self.root_error),
+            ("defect_trigger_symptom", &self.defect_trigger_symptom),
+            ("one_guardrail", &self.one_guardrail),
+        ] {
+            if let Some(v) = val {
+                p.push((k, Value::str(v)));
+            }
         }
         Value::obj(p)
     }
@@ -421,6 +491,11 @@ mod tests {
             forbidden_dead_end: Some("Do not clamp payload_len; fix header math.".into()),
             guardrail: Some("Preserve buf.len() >= HEADER_LEN.".into()),
             target_scope: vec!["src/parser/frame.rs".into()],
+            exit_code: None,
+            source_location: None,
+            root_error: None,
+            defect_trigger_symptom: None,
+            one_guardrail: None,
         }
     }
 

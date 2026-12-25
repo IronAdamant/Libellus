@@ -65,11 +65,16 @@ Complete file formats and wire contracts are specified in [SPEC.md](SPEC.md).
    - Includes a 30-task zero-catch pruning report flagging playbooks and lenses that caught zero defects across the window.
 3. **Durable Git-tracked docs promotion:**
    - `libellus promote --target docs` / `libellus_promote` with `target: "docs"` exports ratified (`resolved`, non-superseded) `decision` notes to `<project>/docs/decisions/<slug>.md` and `dead-end` invariants to `<project>/docs/invariants.md`. Repeat calls are idempotent and write no duplicate entries. Default target remains `"relatum"` (with `scope`). Targets are exclusive: a note promotes to Relatum or docs, not both.
-4. **Validated `FailureCapsule` frontmatter on `kind: dead-end`:**
+4. **Validated `FailureCapsule` frontmatter & Gen-2 Failure Inoculation Block (`capsule-inoculation`):**
    - Legacy `dead-end` notes remain valid unchanged.
-   - Structured capsules (`--capsule JSON`, `--capsule-file PATH`, or `capsule` in MCP `libellus_note`) validate 4 required fields (`attempt`, `failure_class`, `next_role`, `brief_attribution_checked: true`) and up to 6 optional single-line diagnostic fields (`failing_command`, `error_signature`, `causal_fact`, `forbidden_dead_end`, `guardrail`, `target_scope`) -- at most 10 fields (12 lines including `---` delimiters).
+   - Structured capsules (`--capsule JSON`, `--capsule-file PATH`, or `capsule` in MCP `libellus_note`) validate 4 required fields (`attempt`, `failure_class`, `next_role`, `brief_attribution_checked: true`), 6 diagnostic fields (`failing_command`, `error_signature`, `causal_fact`, `forbidden_dead_end`, `guardrail`, `target_scope`), and 5 optional inoculation fields (`exit_code`, `source_location`, `root_error`, `defect_trigger_symptom`, `one_guardrail`).
    - 5-way failure taxonomy (`deterministic_regression`, `intermittent_flake`, `mutation_survivor`, `slo_regression`, `harness_or_fixture_defect`) mapped to 5 roles (`builder`, `runner`, `debugger`, `coordinator`, `human`).
-5. **Typed board edges & `if_assignee` compare-and-swap:**
+   - `libellus capsule-inoculation --id <note> [--json] [--verbose] [--max-bytes N]` and MCP `libellus_capsule_inoculation` distil any `FailureCapsule` note into a compact (`<= 2 KiB` default) zero-history Gen-2 Failure Inoculation Block (`failing_command`, `exit_code`, `source_location`, `root_error`, `defect_trigger_symptom`, `one_guardrail`, plus concise Markdown).
+5. **Shared Standalone Conventions (Velum 0.3.0):**
+   - **Dynamic git-root discovery & `$HOME` refusal:** Every CLI command and MCP tool accepts `--project-root` / `project_root` and `--allow-home-root` / `allow_home_root`, resolving the nearest git root via embedded `velum::root` and refusing `$HOME` and filesystem roots unless overridden (preserving explicit `LIBELLUS_DIR` / `LIBELLUS_STORE`).
+   - **Compact-by-default outputs (`<= 2-4 KiB`):** `brief`, `ls`, `board`, `ledger`, `ablation`, `doctor`, and `capsule-inoculation` shape large responses via embedded `velum::compact` with `truncated_count`, `verbose_hint`, and opt-in `--verbose` / `verbose: true` or `--max-bytes` / `max_bytes`.
+   - **5-state `health` in `libellus ready --json`:** Emits canonical `velum::health::ReadyEnvelope` (`UNINDEXED | INDEXING | READY_EMPTY | READY | ERROR`); empty or missing stores report `READY_EMPTY`, never false-green `PASS`.
+6. **Typed board edges & `if_assignee` compare-and-swap:**
    - Five typed directed board edges (`blocks`, `validates`, `discovered-from`, `root-cause`, `supersedes`) written as `<kind>:<task-id>` in `edges` (or exact typed `waits_on`). `discovered-from` is provenance, not a dependency. Cycles, dangling edges, or malformed edges already on disk are reported as warnings without locking the board; only new cycles are refused.
    - `if_assignee` compare-and-swap check (no expiry) on `plan` `set` operations prevents concurrent sub-agents from overwriting another agent's owned task.
 6. **Read-only sandbox fallback:**
@@ -202,23 +207,24 @@ Or via `npx`: `"command": "npx", "args": ["-y", "@iron_adamant/libellus", "mcp"]
 - Antigravity (AGY): `agy mcp add libellus -- libellus-mcp`
 - MCP Registry ID: `io.github.IronAdamant/libellus`. Set `LIBELLUS_DIR` only if the host starts outside the project.
 
-#### MCP Tools (11 Tools Across 3 Groups) & Byte Budgets
+#### MCP Tools (12 Tools Across 3 Groups) & Byte Budgets
 
 | Tool | Group | Purpose |
 |---|---|---|
 | `libellus_note` | `core` | Write 1 or up to 50 notes (`notes`, partial-refusal batch); supports `supersedes`, `lane`, `capsule` |
 | `libellus_get` | `core` | Read one note with body, `stamp`, and `drifted` flag |
 | `libellus_resolve` | `core` | Resolve 1 or up to 50 notes (`items`, partial-refusal), `--supersede`, `lane`, or `keep` |
-| `libellus_ls` | `core` | List agent notes with cursor paging (`before_id` / `next_before_id`) |
+| `libellus_ls` | `core` | List agent notes with cursor paging (`before_id` / `next_before_id`) and compact default |
 | `libellus_brief` | `core` | Render bounded compaction brief (with open board tasks and spend summary) |
-| `libellus_doctor` | `core` | Diagnose setup and verify notes, ledgers, and board (`fix` clears stale temps / 1.3 locks) |
 | `libellus_promote` | `core` | Promote note to Relatum (`target: "relatum"`, default) or repo docs (`target: "docs"`) |
+| `libellus_capsule_inoculation` | `core` | Distil a `FailureCapsule` dead-end note into a compact Gen-2 Failure Inoculation Block |
+| `libellus_doctor` | `core` | Diagnose setup and verify notes, ledgers, and board (`fix` clears stale temps / 1.3 locks) |
 | `libellus_spend` | `ledger` | Record step tokens/cost or usage meter reading (`limit`/`percent`); 32 MiB cap |
 | `libellus_ledger` | `ledger` | Spend totals, context warnings, limit projections, `archive: true`, `ablation: true` KPIs, or record `outcome` |
 | `libellus_plan` | `board` | Atomic board mutations: up to 100 `ops` (`edges`, `if_assignee`), `outline`, or `replace` |
 | `libellus_board` | `board` | Render board tree with counts, filterable by `owner` or `project` |
 
-- **Wire budgets (`tests/surface.rs`):** Compact `tools/list` JSON is held strictly `<= 9,900` bytes (every group on) and server `instructions` `< 600` bytes.
+- **Wire budgets (`tests/surface.rs`):** Compact `tools/list` JSON is held strictly `<= 13,500` bytes (every group on) and server `instructions` `< 600` bytes.
 - **Tool groups:** `core` is always on. Disable `ledger` or `board` via `AGENTS.md` `agent-tools` block or override with `LIBELLUS_TOOLS` / `LIBELLUS_DISABLE`:
 
 ````markdown

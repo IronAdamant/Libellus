@@ -523,7 +523,7 @@ fn tool_descriptions_restore_guidance_and_drop_private_labels() {
                 .and_then(|c| c.get("properties"))
                 .unwrap();
             if let Value::Object(pairs) = cap_props {
-                assert_eq!(pairs.len(), 10);
+                assert_eq!(pairs.len(), 15);
                 for (k, v) in pairs {
                     let doc = v.get("description").and_then(Value::as_str).unwrap_or("");
                     assert!(!doc.is_empty(), "capsule.{k} has empty description");

@@ -67,6 +67,21 @@ impl Value {
         }
     }
 
+    /// A signed integer that fits `i64`; `None` for fractions or exponents.
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Value::Number(n) => {
+                let digits = n.strip_prefix('-').unwrap_or(n);
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    n.parse().ok()
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub fn as_array(&self) -> Option<&[Value]> {
         match self {
             Value::Array(a) => Some(a),

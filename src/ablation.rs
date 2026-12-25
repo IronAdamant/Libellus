@@ -16,9 +16,11 @@
 //!
 //! Also produces a 30-task zero-catch pruning report for playbooks and lenses.
 
+use crate::compact_out::{self, CompactOpts};
 use crate::fsx;
 use crate::json::{self, Value};
 use crate::ledger::Entry;
+use crate::root_ctx::RootOpts;
 use crate::store::{Locked, Store};
 use crate::tool::{Kind, Param};
 use std::collections::{BTreeMap, HashMap};
@@ -73,6 +75,26 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    /// Redact secrets in every user-controlled string field before persisting.
+    fn redact(&mut self) -> Result<(), String> {
+        self.task_id = crate::privacy_guard::redact_slug_safe(&self.task_id, "task_id")?;
+        for (field, list) in [
+            ("playbooks_used", &mut self.playbooks_used),
+            ("lenses_used", &mut self.lenses_used),
+            ("caught_by", &mut self.caught_by),
+        ] {
+            let mut cleaned = Vec::with_capacity(list.len());
+            for item in list.iter() {
+                let red = crate::privacy_guard::redact_text(item, field)?;
+                if !cleaned.contains(&red) {
+                    cleaned.push(red);
+                }
+            }
+            *list = cleaned;
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !fsx::valid_timestamp(&self.ts) {
             return Err(format!(
@@ -227,7 +249,7 @@ impl Outcome {
             None if default_ts => fsx::now_iso(),
             None => return Err("missing \"ts\"".into()),
         };
-        let out = Outcome {
+        let mut out = Outcome {
             ts,
             task_id: req_str("task_id")?,
             risk_tier: req_str("risk_tier")?,
@@ -250,6 +272,9 @@ impl Outcome {
             lenses_used: opt_list("lenses_used")?,
             caught_by: opt_list("caught_by")?,
         };
+        if default_ts {
+            out.redact()?;
+        }
         out.validate()?;
         Ok(out)
     }
@@ -364,8 +389,13 @@ pub fn append_batch(store: &Store, outcomes: &[Outcome]) -> Result<(u64, u64), S
 
 /// Record one outcome from a JSON object (MCP `libellus_ledger outcome={...}`).
 pub fn record_outcome_value(v: &Value) -> Result<Value, String> {
+    record_outcome_value_with(v, &RootOpts::default())
+}
+
+/// Record one outcome using per-call `RootOpts`.
+pub fn record_outcome_value_with(v: &Value, opts: &RootOpts) -> Result<Value, String> {
     let outcome = Outcome::from_value(v, true)?;
-    let (store, created) = Store::open_or_create()?;
+    let (store, created) = Store::open_or_create_with(opts)?;
     let (recorded, skipped) = append_batch(&store, std::slice::from_ref(&outcome))?;
     let mut pairs = vec![
         ("recorded", Value::uint(recorded)),
@@ -382,8 +412,13 @@ pub fn record_outcome_value(v: &Value) -> Result<Value, String> {
 /// Read-only ablation KPI report from the current working directory.
 /// Creates zero files/directories when no store or no `outcomes.jsonl` exists.
 pub fn report_from_cwd(risk_tier: Option<&str>) -> Result<Value, String> {
+    report_with(&RootOpts::default(), risk_tier)
+}
+
+/// Read-only ablation KPI report under per-call `RootOpts`.
+pub fn report_with(opts: &RootOpts, risk_tier: Option<&str>) -> Result<Value, String> {
     check_filter_tier(risk_tier)?;
-    let Some(store) = Store::find()? else {
+    let Some(store) = Store::find_with(opts)? else {
         return Ok(compute_report(&[], &[], risk_tier));
     };
     report(&store, risk_tier)
@@ -894,15 +929,33 @@ const OUTCOME_PARAMS: &[Param] = &[
         doc: "",
         choices: &[],
     },
+    Param {
+        name: "project_root",
+        kind: Kind::Str,
+        required: false,
+        doc: "",
+        choices: &[],
+    },
+    Param {
+        name: "allow_home_root",
+        kind: Kind::Bool,
+        required: false,
+        doc: "",
+        choices: &[],
+    },
 ];
 
 /// CLI `libellus outcome --task_id ...` or `libellus outcome --stdin`.
 /// Returns `Err((exit_code, msg))` so flag/usage errors exit 2.
 pub fn run_outcome_cli(argv: &[String]) -> Result<Value, (i32, String)> {
     if argv.iter().any(|a| a == "--stdin") {
-        if argv.len() != 1 {
-            return Err((2, "outcome --stdin takes no other flag".into()));
-        }
+        let rest: Vec<String> = argv
+            .iter()
+            .filter(|a| a.as_str() != "--stdin")
+            .cloned()
+            .collect();
+        let root_opts = crate::root_ctx::parse_root_only_flags("outcome --stdin", &rest)
+            .map_err(|(_, _)| (2, "outcome --stdin takes no other flag".to_string()))?;
         let mut text = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut text)
             .map_err(|e| (1, format!("cannot read stdin: {e}")))?;
@@ -919,7 +972,7 @@ pub fn run_outcome_cli(argv: &[String]) -> Result<Value, (i32, String)> {
         if batch.is_empty() {
             return Err((1, "nothing recorded: stdin held no lines".into()));
         }
-        let (store, created) = Store::open_or_create().map_err(|e| (1, e))?;
+        let (store, created) = Store::open_or_create_with(&root_opts).map_err(|e| (1, e))?;
         let (recorded, skipped) = append_batch(&store, &batch).map_err(|e| (1, e))?;
         let mut pairs = vec![("recorded", Value::uint(recorded))];
         if skipped > 0 {
@@ -932,6 +985,10 @@ pub fn run_outcome_cli(argv: &[String]) -> Result<Value, (i32, String)> {
     let s = |k: &str| parsed.get(k).and_then(Value::as_str);
     let b = |k: &str| parsed.get(k).and_then(Value::as_bool);
     let u = |k: &str| parsed.get(k).and_then(Value::as_u64);
+    let root_opts = RootOpts {
+        project_root: s("project_root").map(str::to_string),
+        allow_home_root: b("allow_home_root").unwrap_or(false),
+    };
     let list = |k: &str| -> Vec<String> {
         parsed
             .get(k)
@@ -944,7 +1001,7 @@ pub fn run_outcome_cli(argv: &[String]) -> Result<Value, (i32, String)> {
             })
             .unwrap_or_default()
     };
-    let outcome = Outcome {
+    let mut outcome = Outcome {
         ts: s("at").map(String::from).unwrap_or_else(fsx::now_iso),
         task_id: s("task_id")
             .ok_or_else(|| (2, "missing required flag: --task_id".to_string()))?
@@ -977,8 +1034,9 @@ pub fn run_outcome_cli(argv: &[String]) -> Result<Value, (i32, String)> {
         lenses_used: list("lenses_used"),
         caught_by: list("caught_by"),
     };
+    outcome.redact().map_err(|e| (1, e))?;
     outcome.validate().map_err(|e| (1, e))?;
-    let (store, created) = Store::open_or_create().map_err(|e| (1, e))?;
+    let (store, created) = Store::open_or_create_with(&root_opts).map_err(|e| (1, e))?;
     let (recorded, skipped) =
         append_batch(&store, std::slice::from_ref(&outcome)).map_err(|e| (1, e))?;
     let mut pairs = vec![
@@ -993,9 +1051,9 @@ pub fn run_outcome_cli(argv: &[String]) -> Result<Value, (i32, String)> {
     crate::store::say_created(Ok(Value::obj(pairs)), &store, created).map_err(|e| (1, e))
 }
 
-/// CLI `libellus ablation [--json] [--risk_tier R0|R1|R2]`.
+/// CLI `libellus ablation [--json] [--risk_tier R0|R1|R2] [--project-root PATH] [--allow-home-root] [--verbose] [--max-bytes N]`.
 /// Without `--json`, returns a compact text summary; with `--json`, returns
-/// the full JSON object.
+/// the compact-shaped JSON object (full with `--verbose`).
 pub fn run_ablation_cli(argv: &[String]) -> Result<String, (i32, String)> {
     let params = [
         Param {
@@ -1012,15 +1070,70 @@ pub fn run_ablation_cli(argv: &[String]) -> Result<String, (i32, String)> {
             doc: "",
             choices: RISK_TIERS,
         },
+        Param {
+            name: "project_root",
+            kind: Kind::Str,
+            required: false,
+            doc: "",
+            choices: &[],
+        },
+        Param {
+            name: "allow_home_root",
+            kind: Kind::Bool,
+            required: false,
+            doc: "",
+            choices: &[],
+        },
+        Param {
+            name: "verbose",
+            kind: Kind::Bool,
+            required: false,
+            doc: "",
+            choices: &[],
+        },
+        Param {
+            name: "max_bytes",
+            kind: Kind::UInt,
+            required: false,
+            doc: "",
+            choices: &[],
+        },
     ];
     let parsed = crate::cli::parse_flags(&params, argv).map_err(|e| (2, e))?;
     let as_json = parsed.get("json").and_then(Value::as_bool) == Some(true);
     let tier = parsed.get("risk_tier").and_then(Value::as_str);
-    let val = report_from_cwd(tier).map_err(|e| (1, e))?;
+    let root_opts = RootOpts {
+        project_root: parsed
+            .get("project_root")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        allow_home_root: parsed
+            .get("allow_home_root")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+    let compact = CompactOpts {
+        verbose: parsed
+            .get("verbose")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        max_bytes: parsed
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize),
+    };
+    let val = report_with(&root_opts, tier).map_err(|e| (1, e))?;
     if as_json {
-        Ok(format!("{}\n", val.to_json()))
+        let shaped = compact_out::shape_value(val, compact, compact_out::REPORT_MAX_BYTES);
+        Ok(format!("{}\n", shaped.to_json()))
     } else {
-        Ok(format_text(&val))
+        let text = format_text(&val);
+        let shaped = compact_out::shape_text(&text, compact, compact_out::REPORT_MAX_BYTES);
+        let mut out = shaped.text;
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        Ok(out)
     }
 }
 

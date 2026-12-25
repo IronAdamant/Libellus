@@ -48,7 +48,7 @@ const FOLD_IDS: usize = 3;
 
 pub fn run(a: &Args) -> Result<Value, String> {
     let agent = a.str("agent").unwrap_or_default();
-    let Some(store) = Store::find()? else {
+    let Some(store) = Store::find_with(&a.root_opts())? else {
         return Ok(Value::obj(vec![
             ("agent", Value::str(agent)),
             ("truncated", Value::Bool(false)),
@@ -124,9 +124,16 @@ pub fn run(a: &Args) -> Result<Value, String> {
     } else {
         Vec::new()
     };
+    let integrity_problems = crate::check::integrity_problems(&store);
     let mut warnings = loaded.warnings;
     warnings.extend(ledger_warnings);
     warnings.extend(swept.errors.iter().cloned());
+    for problem in &integrity_problems {
+        let msg = crate::fsx::clip(problem, 300).to_string();
+        if !warnings.iter().any(|w| w == &msg) {
+            warnings.push(msg);
+        }
+    }
     let view = View::new(&notes, now, settings);
     let parts = Parts {
         agent,
@@ -144,25 +151,44 @@ pub fn run(a: &Args) -> Result<Value, String> {
         settings,
     };
 
+    // Compact-by-default text cap (<= 3.5 KiB) unless verbose or an explicit
+    // wide `max_items > 5` request is given without `max_bytes`.
+    let compact = a.compact_opts();
+    let explicit_wide = a.uint("max_items").is_some_and(|n| n > 5) && compact.max_bytes.is_none();
+    let text_budget = if compact.verbose || explicit_wide {
+        MAX_TEXT
+    } else {
+        compact
+            .max_bytes
+            .unwrap_or(crate::compact_out::REPORT_MAX_BYTES)
+    };
+
     // Fewer items per section until the text fits; whole lines only.
     let mut shown = max;
     let mut out = compose(&parts, shown, false);
-    while out.len() > MAX_TEXT && shown > 1 {
+    while out.len() > text_budget && shown > 1 {
         shown -= 1;
         out = compose(&parts, shown, true);
     }
     let mut truncated = requested > MAX_ITEMS || shown < max || out.truncated;
     let mut text = out.text.clone();
-    if out.len() > MAX_TEXT {
-        let notice = format!(
-            "\nBrief cut after a whole line to fit {MAX_TEXT} bytes. Call libellus_ls or libellus_get for the rest.\n"
-        );
-        let room = MAX_TEXT.saturating_sub(out.next.len() + notice.len());
-        cut_whole_lines(&mut text, room);
-        text.push_str(&notice);
+    if out.len() > text_budget {
+        if compact.verbose || explicit_wide {
+            let notice = format!(
+                "\nBrief cut after a whole line to fit {MAX_TEXT} bytes. Call libellus_ls or libellus_get for the rest.\n"
+            );
+            let room = MAX_TEXT.saturating_sub(out.next.len() + notice.len());
+            cut_whole_lines(&mut text, room);
+            text.push_str(&notice);
+            text.push_str(&out.next);
+        } else {
+            text.push_str(&out.next);
+            text = crate::compact_out::shape_text(&text, compact, text_budget).text;
+        }
         truncated = true;
+    } else {
+        text.push_str(&out.next);
     }
-    text.push_str(&out.next);
 
     let (open_groups, open_total) = view.open_page(shown);
     let old_questions: Vec<Value> = view
@@ -181,8 +207,29 @@ pub fn run(a: &Args) -> Result<Value, String> {
         .map(|(key, row)| (key.clone(), row.to_value()))
         .collect();
     let shown_tasks = tasks.len().min(shown);
-    let mut pairs = vec![
-        ("agent".to_string(), Value::str(agent)),
+    let mut pairs = vec![("agent".to_string(), Value::str(agent))];
+    if !integrity_problems.is_empty() {
+        pairs.push((
+            "store_health".to_string(),
+            Value::str(crate::velum::health::HealthState::Error.as_str()),
+        ));
+        pairs.push((
+            "store_integrity_errors".to_string(),
+            Value::Array(
+                integrity_problems
+                    .iter()
+                    .map(|p| Value::str(crate::fsx::clip(p, 300)))
+                    .collect(),
+            ),
+        ));
+    }
+    if !warnings.is_empty() {
+        pairs.push((
+            "warnings".to_string(),
+            Value::Array(warnings.iter().map(Value::str).collect()),
+        ));
+    }
+    pairs.extend(vec![
         ("open_questions".to_string(), groups_json(open_groups)),
         (
             "open_questions_total".to_string(),
@@ -215,7 +262,7 @@ pub fn run(a: &Args) -> Result<Value, String> {
             "text".to_string(),
             Value::String(crate::tool::localize(&text)),
         ),
-    ];
+    ]);
     match view.state {
         State::Dropped(n) | State::Retired(n) => {
             let key = if matches!(view.state, State::Retired(_)) {
@@ -279,13 +326,16 @@ pub fn run(a: &Args) -> Result<Value, String> {
     if let Some(err) = ledger_error {
         pairs.push(("ledger_error".to_string(), Value::String(err)));
     }
-    if !warnings.is_empty() {
-        pairs.push((
-            "warnings".to_string(),
-            Value::Array(warnings.iter().map(Value::str).collect()),
-        ));
+    let reply = Value::Object(pairs);
+    if compact.verbose || explicit_wide {
+        Ok(reply)
+    } else {
+        Ok(crate::compact_out::shape_value(
+            reply,
+            compact,
+            crate::compact_out::REPORT_MAX_BYTES,
+        ))
     }
-    Ok(Value::Object(pairs))
 }
 
 /// Everything the text is composed from, read once.

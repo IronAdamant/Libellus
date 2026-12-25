@@ -351,7 +351,7 @@ pub fn append(store: &Store, entry: &Entry) -> Result<Recorded, String> {
         ));
     }
     let (agent_totals, task_totals) = match ledger_meta::matching(&path, prev_len)? {
-        Some(cache) => {
+        Some((cache, mut hasher)) => {
             let mut agent_totals = cache.totals.clone();
             if agent_totals.add(entry).is_err() {
                 return Err(overflow_msg(&path));
@@ -376,12 +376,14 @@ pub fn append(store: &Store, entry: &Entry) -> Result<Recorded, String> {
                 (task_totals, HashMap::new(), false)
             };
             write_line(&path, prev_len, line.as_bytes())?;
+            hasher.update(line.as_bytes());
             let saved = ledger_meta::Cache {
                 len: prev_len + line.len() as u64,
                 totals: agent_totals.clone(),
                 tasks,
                 tasks_complete,
                 last_hash: ledger_meta::hash_bytes(line.as_bytes()),
+                sha256: hasher.finalize_hex(),
             };
             let _ = ledger_meta::save(&path, &saved);
             (agent_totals, task_totals)
@@ -453,6 +455,9 @@ pub fn append_batch(store: &Store, entries: Vec<Entry>) -> Result<Batch, String>
                 "not recorded: {}. Nothing was written.",
                 overflow_text(&path, over.line)
             ));
+        }
+        if let Some(first_warn) = existing.warnings.first() {
+            return Err(format!("not recorded: {first_warn} Nothing was written."));
         }
         let mut keys: std::collections::HashSet<String> = existing
             .entries
@@ -587,6 +592,11 @@ fn append_from_file(
             overflow_text(path, over.line)
         ));
     }
+    if let Some(first_warn) = existing.warnings.first() {
+        return Err(format!(
+            "not appended: {first_warn} The file was not changed."
+        ));
+    }
     let mut agent_totals = so_far;
     if agent_totals.add(entry).is_err() {
         return Err(overflow_msg(path));
@@ -603,14 +613,18 @@ fn append_from_file(
     if !tasks_complete {
         tasks.clear();
     }
-    let saved = ledger_meta::Cache {
-        len: prev_len + line.len() as u64,
-        totals: agent_totals.clone(),
-        tasks,
-        tasks_complete,
-        last_hash: ledger_meta::hash_bytes(line.as_bytes()),
-    };
-    let _ = ledger_meta::save(path, &saved);
+    let new_len = prev_len + line.len() as u64;
+    if let Some((_, sha256)) = ledger_meta::hash_file(path, new_len)? {
+        let saved = ledger_meta::Cache {
+            len: new_len,
+            totals: agent_totals.clone(),
+            tasks,
+            tasks_complete,
+            last_hash: ledger_meta::hash_bytes(line.as_bytes()),
+            sha256,
+        };
+        let _ = ledger_meta::save(path, &saved);
+    }
     Ok((agent_totals, task_totals))
 }
 
@@ -722,7 +736,11 @@ pub fn load_report(store: &Store, agent: &str) -> Result<Summed, String> {
     }
     let lock = store.lock_or_readonly(Locked::Ledger(agent))?;
     let summed = read_summed(store, agent)?;
-    if lock.is_some() && summed.overflow_line.is_none() && !summed.torn {
+    if lock.is_some()
+        && summed.overflow_line.is_none()
+        && !summed.torn
+        && summed.warnings.is_empty()
+    {
         let _ = ledger_meta::store_entries(&path, &summed.entries);
     }
     Ok(summed)

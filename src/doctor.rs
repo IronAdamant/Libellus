@@ -41,6 +41,9 @@ fn env(var: &str) -> Option<String> {
 
 pub fn run(a: &Args) -> Result<Value, String> {
     let fix = a.bool("fix").unwrap_or(false);
+    let root_opts = a.root_opts();
+    // Validate root refusal upfront so `$HOME` / filesystem roots fail closed.
+    crate::root_ctx::resolve(&root_opts)?;
     let mut checks = vec![pass(
         "version",
         format!(
@@ -67,7 +70,7 @@ pub fn run(a: &Args) -> Result<Value, String> {
             "LIBELLUS_AGENT is not set: every call passes agent".into(),
         ),
     });
-    let store = Store::open();
+    let store = Store::open_with(&root_opts);
     let dir_env = env("LIBELLUS_DIR");
     let store = match store {
         Ok(s) => {
@@ -173,9 +176,11 @@ pub fn run(a: &Args) -> Result<Value, String> {
             ),
         });
     }
-    checks.push(groups_check());
+    checks.push(groups_check(&root_opts));
     checks.push(mcp_binary());
-    checks.push(match crate::promote::find_relatum() {
+    let relatum_start = store.as_ref().map(|s| s.project.as_path());
+    checks.push(
+        match crate::promote::find_relatum_from(relatum_start, root_opts.allow_home_root) {
         Ok(dir) => pass("relatum", format!("libellus_promote writes to {}", dir.display())),
         Err(e) if e.starts_with("no .swarmnotes") => Check {
             name: "relatum",
@@ -195,7 +200,7 @@ pub fn run(a: &Args) -> Result<Value, String> {
         }
     }
     let ok = checks.iter().all(|c| c.ok);
-    Ok(Value::obj(vec![
+    let reply = Value::obj(vec![
         ("ok", Value::Bool(ok)),
         (
             "checks",
@@ -213,7 +218,12 @@ pub fn run(a: &Args) -> Result<Value, String> {
                     .collect(),
             ),
         ),
-    ]))
+    ]);
+    Ok(crate::compact_out::shape_value(
+        reply,
+        a.compact_opts(),
+        crate::compact_out::REPORT_MAX_BYTES,
+    ))
 }
 
 /// At most ten items, each whole, then how many more there are.
@@ -272,8 +282,8 @@ fn file_system(store: &Store) -> Check {
     }
 }
 
-fn groups_check() -> Check {
-    let project = crate::store::project_dir();
+fn groups_check(root_opts: &crate::root_ctx::RootOpts) -> Check {
+    let project = crate::store::project_dir_with(root_opts);
     let enabled = crate::groups::enabled(
         crate::tools::TOOLS,
         "libellus",

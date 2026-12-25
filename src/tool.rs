@@ -10,6 +10,7 @@ use crate::json::Value;
 pub enum Kind {
     Str,
     UInt,
+    Int,
     Bool,
     StrList,
     /// One JSON object whose keys are these parameters.
@@ -113,8 +114,28 @@ impl Args {
         self.get(name).and_then(Value::as_u64)
     }
 
+    pub fn int(&self, name: &str) -> Option<i64> {
+        self.get(name).and_then(Value::as_i64)
+    }
+
     pub fn bool(&self, name: &str) -> Option<bool> {
         self.get(name).and_then(Value::as_bool)
+    }
+
+    /// Shared per-call root options (`project_root`, `allow_home_root`).
+    pub fn root_opts(&self) -> crate::root_ctx::RootOpts {
+        crate::root_ctx::RootOpts {
+            project_root: self.str("project_root").map(str::to_string),
+            allow_home_root: self.bool("allow_home_root").unwrap_or(false),
+        }
+    }
+
+    /// Shared compact-output options (`verbose`, `max_bytes`).
+    pub fn compact_opts(&self) -> crate::compact_out::CompactOpts {
+        crate::compact_out::CompactOpts {
+            verbose: self.bool("verbose").unwrap_or(false),
+            max_bytes: self.uint("max_bytes").map(|n| n as usize),
+        }
     }
 
     pub fn list(&self, name: &str) -> Vec<&str> {
@@ -161,7 +182,7 @@ fn param_schema(p: &Param) -> Value {
         "type",
         Value::str(match p.kind {
             Kind::Str => "string",
-            Kind::UInt => "integer",
+            Kind::UInt | Kind::Int => "integer",
             Kind::Bool => "boolean",
             Kind::StrList | Kind::Objects(..) | Kind::Batch(..) => "array",
             Kind::Object(_) | Kind::FreeObject => "object",
@@ -187,7 +208,7 @@ fn param_schema(p: &Param) -> Value {
             f.push(("items", Value::obj(object_schema(fields))));
             f.push(("maxItems", Value::uint(max as u64)));
         }
-        Kind::Str | Kind::Bool | Kind::FreeObject => {}
+        Kind::Str | Kind::Int | Kind::Bool | Kind::FreeObject => {}
     }
     if !p.choices.is_empty() {
         f.push((
@@ -356,6 +377,8 @@ fn check_value(p: &Param, v: &Value) -> Result<(), String> {
                 p.name
             ))
         }
+        (Kind::Int, v) if v.as_i64().is_some() => Ok(()),
+        (Kind::Int, _) => bad("an integer"),
         (Kind::Bool, Value::Bool(_)) => Ok(()),
         (Kind::Bool, _) => bad("a boolean"),
         (Kind::StrList, Value::Array(items)) => {

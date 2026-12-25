@@ -160,7 +160,7 @@ const SINGLE: &[&str] = &[
 ];
 
 pub fn add(a: &Args) -> Result<Value, String> {
-    let (store, created) = Store::open_or_create()?;
+    let (store, created) = Store::open_or_create_with(&a.root_opts())?;
     let reply = add_in(&store, a);
     crate::store::say_created(reply, &store, created)
 }
@@ -611,6 +611,8 @@ fn check_new(
         }
     }
     note::validate_summary_shape(summary)?;
+    let summary_red = crate::privacy_guard::redact_text(summary, "summary")?;
+    let body_red = crate::privacy_guard::redact_text(body.unwrap_or_default(), "body")?;
     if let Some(l) = lane {
         if !fsx::valid_slug(l) {
             return Err(format!(
@@ -619,11 +621,16 @@ fn check_new(
             ));
         }
     }
-    if let Some(bad) = evidence.iter().find(|p| !note::valid_pointer(p)) {
-        return Err(format!(
-            "bad evidence pointer \"{}\": use tool:reference with no spaces, commas or brackets",
-            fsx::clip(bad, 60)
-        ));
+    let mut redacted_evidence = Vec::with_capacity(evidence.len());
+    for ptr in evidence {
+        let safe_ptr = crate::privacy_guard::redact_evidence_pointer(&ptr)?;
+        if !note::valid_pointer(&safe_ptr) {
+            return Err(format!(
+                "bad evidence pointer \"{}\": use tool:reference with no spaces, commas or brackets",
+                fsx::clip(&safe_ptr, 60)
+            ));
+        }
+        redacted_evidence.push(safe_ptr);
     }
     if let Some(bad) = tags.iter().find(|t| !fsx::valid_slug(t)) {
         return Err(format!("bad tag \"{}\": use a slug", fsx::clip(bad, 40)));
@@ -647,10 +654,9 @@ fn check_new(
             named.push(s);
         }
     }
-    let body = body.unwrap_or_default();
-    let (summary, body, cut_from) = match note::fit_summary(summary, body) {
-        Some((cut, whole)) => (cut, whole, Some(summary.chars().count())),
-        None => (summary.to_string(), body.to_string(), None),
+    let (summary, body, cut_from) = match note::fit_summary(&summary_red, &body_red) {
+        Some((cut, whole)) => (cut, whole, Some(summary_red.chars().count())),
+        None => (summary_red, body_red, None),
     };
     // A compaction line from an older Mem-Harness is a finding, not a state.
     let from_compact = kind == "context" && seen.iter().any(|t| t == note::FROM_COMPACT);
@@ -662,7 +668,12 @@ fn check_new(
                 "capsule is only valid on kind: dead-end notes, got kind \"{kind}\""
             ));
         }
-        Some(v) => Some(crate::capsule::FailureCapsule::from_json(v)?),
+        Some(v) => {
+            let mut cap = crate::capsule::FailureCapsule::from_json(v)?;
+            crate::privacy_guard::redact_capsule(&mut cap)?;
+            cap.validate()?;
+            Some(cap)
+        }
     };
     Ok(NewNote {
         id: id.map(str::to_string),
@@ -676,7 +687,7 @@ fn check_new(
             .to_string(),
         summary,
         body,
-        evidence,
+        evidence: redacted_evidence,
         tags: seen,
         lane: lane.map(str::to_string),
         supersedes: named,
@@ -745,7 +756,7 @@ fn write_new(
 const SINGLE_RESOLVE: &[&str] = &["id", "outcome", "supersede"];
 
 pub fn resolve(a: &Args) -> Result<Value, String> {
-    let store = Store::open()?;
+    let store = Store::open_with(&a.root_opts())?;
     let agent = a.str("agent").unwrap_or_default();
     if let Some(lane) = a.str("lane") {
         if let Some(extra) = ["items", "id", "supersede", "keep"]
@@ -894,6 +905,7 @@ fn close_lane(
     let outcome = outcome
         .map(str::to_string)
         .unwrap_or_else(|| format!("Closed with lane {lane}"));
+    let outcome = crate::privacy_guard::redact_text(&outcome, "outcome")?;
     note::validate_outcome(&outcome)?;
     let notes = note::load_all(store, agent)?.notes;
     let open = |n: &&Note| n.kind == "question" && n.status == "open";
@@ -1074,7 +1086,8 @@ fn resolve_one(
         None
     };
     let mut n = note::load_one(store, agent, id)?;
-    let supersede = wants_supersede(outcome, supersede);
+    let outcome = crate::privacy_guard::redact_text(outcome, "outcome")?;
+    let supersede = wants_supersede(&outcome, supersede);
     if n.status == "resolved" && !supersede {
         return Err(already_resolved(id));
     }
@@ -1082,7 +1095,7 @@ fn resolve_one(
     if supersede {
         n.superseded = true;
     }
-    n.body = note::append_outcome(&n.body, outcome);
+    n.body = note::append_outcome(&n.body, &outcome);
     let text = n.seal();
     fsx::write_atomic(&path, text.as_bytes(), true)
         .map_err(|e| format!("note \"{id}\" not updated: {e}"))?;

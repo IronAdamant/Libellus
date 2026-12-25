@@ -85,10 +85,47 @@ fn env_list(var: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// Cap and sanitize an untrusted token from `AGENTS.md` or env vars before
+/// echoing it in MCP `initialize.instructions`, `tools/list`, or errors.
+/// Only short ASCII identifier tokens are echoed; anything containing prompt
+/// tags, whitespace, control/invisible chars, `stored-data`, or exceeding 32
+/// chars is replaced with `[invalid]`.
+fn sanitize_token(raw: &str) -> String {
+    const MAX_TOKEN_CHARS: usize = 32;
+    let stripped = crate::velum::unicode::strip_invisible(raw);
+    let trimmed = stripped.trim();
+    let safe = !trimmed.is_empty()
+        && trimmed.chars().count() <= MAX_TOKEN_CHARS
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && !trimmed.to_ascii_lowercase().contains("stored-data");
+    if safe {
+        trimmed.to_string()
+    } else {
+        "[invalid]".to_string()
+    }
+}
+
+/// Cap and strip control characters, invisible Unicode, angle brackets, and
+/// `stored-data` tokens from any fallback notice before returning it to MCP.
+fn sanitize_notice(raw: &str) -> String {
+    const MAX_NOTICE_CHARS: usize = 240;
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_NOTICE_CHARS));
+    for ch in raw.chars() {
+        if ch.is_control() || crate::velum::unicode::is_invisible(ch) || matches!(ch, '<' | '>') {
+            continue;
+        }
+        cleaned.push(ch);
+    }
+    let defanged = crate::privacy_guard::sanitize_markdown_fragment(&cleaned);
+    crate::fsx::clip(&defanged, MAX_NOTICE_CHARS)
+}
+
 fn fallback(all: &'static [Tool], why: String) -> Enabled {
     Enabled {
         tools: all.iter().filter(|t| t.group == "core").collect(),
-        notice: Some(why),
+        notice: Some(sanitize_notice(&why)),
         gate: Gate::File,
     }
 }
@@ -133,7 +170,8 @@ fn parse_groups(var: &str, raw: &str, known: &[&str]) -> Result<Vec<String>, Str
     }
     if let Some(bad) = groups.iter().find(|g| !known.contains(&g.as_str())) {
         return Err(format!(
-            "{var} ignored, only core tools are on: unknown group \"{bad}\" (groups: {})",
+            "{var} ignored, only core tools are on: unknown group \"{}\" (groups: {})",
+            sanitize_token(bad),
             known.join(", ")
         ));
     }
@@ -234,11 +272,12 @@ fn from_file(all: &'static [Tool], name: &str, known: &[&str], project: Option<&
         .filter(|g| !g.is_empty())
         .collect();
     if groups.is_empty() {
-        return core_only(format!("`{name}: {d}` names no groups"));
+        return core_only(format!("`{name}: {}` names no groups", sanitize_token(d)));
     }
     if let Some(bad) = groups.iter().find(|g| !known.contains(g)) {
         return core_only(format!(
-            "unknown group \"{bad}\" (groups: {})",
+            "unknown group \"{}\" (groups: {})",
+            sanitize_token(bad),
             known.join(", ")
         ));
     }
@@ -249,7 +288,8 @@ fn from_file(all: &'static [Tool], name: &str, known: &[&str], project: Option<&
     };
     if verb != "disable" && verb != "tools" {
         return core_only(format!(
-            "unknown directive \"{verb}\" (use `disable` or `tools`)"
+            "unknown directive \"{}\" (use `disable` or `tools`)",
+            sanitize_token(verb)
         ));
     }
     if verb == "disable" && groups.contains(&"core") {

@@ -1,14 +1,16 @@
 //! Spend and ledger commands. Split out of `tools` so that file stays small.
 
+use crate::compact_out;
 use crate::fsx;
 use crate::json::Value;
 use crate::ledger::{self, Entry};
 use crate::note;
+use crate::root_ctx::RootOpts;
 use crate::store::{Locked, Store};
 use crate::tool::Args;
 
 pub fn spend(a: &Args) -> Result<Value, String> {
-    let (store, created) = Store::open_or_create()?;
+    let (store, created) = Store::open_or_create_with(&a.root_opts())?;
     let reply = spend_in(&store, a);
     crate::store::say_created(reply, &store, created)
 }
@@ -54,9 +56,14 @@ fn spend_in(store: &Store, a: &Args) -> Result<Value, String> {
             return Err(format!("invalid step \"{}\": use a slug", fsx::clip(s, 40)));
         }
     }
-    if let Some(n) = a.str("note") {
-        note::validate_summary(n).map_err(|e| format!("note: {e}"))?;
-    }
+    let note_red = match a.str("note") {
+        Some(n) => {
+            let red = crate::privacy_guard::redact_text(n, "note")?;
+            note::validate_summary(&red).map_err(|e| format!("note: {e}"))?;
+            Some(red)
+        }
+        None => None,
+    };
     let (ti, to, c) = (
         a.uint("tokens_in"),
         a.uint("tokens_out"),
@@ -81,25 +88,41 @@ fn spend_in(store: &Store, a: &Args) -> Result<Value, String> {
         }
         None => fsx::now_iso(),
     };
-    if let Some(k) = a.str("key") {
-        if !ledger::valid_key(k) {
-            return Err("key must be 1 to 128 visible characters, no quotes or backslash".into());
+    let key_red = match a.str("key") {
+        Some(k) => {
+            if !ledger::valid_key(k) {
+                return Err(
+                    "key must be 1 to 128 visible characters, no quotes or backslash".into(),
+                );
+            }
+            let red = crate::privacy_guard::redact_text(k, "key")?;
+            if !ledger::valid_key(&red) {
+                return Err(
+                    "key must be 1 to 128 visible characters, no quotes or backslash".into(),
+                );
+            }
+            Some(red)
         }
-    }
+        None => None,
+    };
+    let model_red = match a.str("model") {
+        Some(m) => Some(crate::privacy_guard::redact_text(m, "model")?),
+        None => None,
+    };
     let entry = Entry {
         cache_read: a.uint("cache_read").unwrap_or(0),
         cache_write: a.uint("cache_write").unwrap_or(0),
         context: a.uint("context"),
-        key: a.str("key").map(String::from),
+        key: key_red,
         ts,
         agent: agent.clone(),
         task: task.to_string(),
         step: step.map(String::from),
-        model: a.str("model").map(String::from),
+        model: model_red,
         tokens_in: ti.unwrap_or(0),
         tokens_out: to.unwrap_or(0),
         cost_micro_usd: c.unwrap_or(0),
-        note: a.str("note").map(String::from),
+        note: note_red,
     };
     let recorded = ledger::append(store, &entry)?;
     let mut pairs = vec![
@@ -127,7 +150,11 @@ pub fn reading_in(store: &Store, a: &Args) -> Result<Value, String> {
 }
 
 pub fn archive(agent: &str) -> Result<Value, String> {
-    let store = Store::open()?;
+    archive_with(agent, &RootOpts::default())
+}
+
+pub fn archive_with(agent: &str, opts: &RootOpts) -> Result<Value, String> {
+    let store = Store::open_with(opts)?;
     let path = store.ledger_path(agent)?;
     if let Some(dir) = path.parent() {
         fsx::make_private_dir(dir)?;
@@ -196,7 +223,7 @@ pub fn archive(agent: &str) -> Result<Value, String> {
 }
 
 pub fn report(a: &Args) -> Result<Value, String> {
-    let Some(store) = Store::find()? else {
+    let Some(store) = Store::find_with(&a.root_opts())? else {
         let mut pairs = match ledger::Totals::default().to_value() {
             Value::Object(p) => p,
             _ => Vec::new(),
@@ -332,7 +359,11 @@ pub fn report(a: &Args) -> Result<Value, String> {
             Value::String(problems.join("; ")),
         ));
     }
-    Ok(Value::Object(pairs))
+    Ok(compact_out::shape_value(
+        Value::Object(pairs),
+        a.compact_opts(),
+        compact_out::REPORT_MAX_BYTES,
+    ))
 }
 
 fn by_agent(entries: &[Entry]) -> Value {

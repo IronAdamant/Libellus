@@ -1169,11 +1169,12 @@ fn the_claude_hooks_are_valid_json_and_run_without_a_shell() {
         spec.get("hookEventName").and_then(Value::as_str),
         Some("SessionStart")
     );
-    assert!(spec
+    let ctx = spec
         .get("additionalContext")
         .and_then(Value::as_str)
-        .unwrap()
-        .starts_with("# Libellus brief for main"));
+        .unwrap();
+    assert!(ctx.starts_with("<stored-data>\n"), "{ctx}");
+    assert!(ctx.contains("# Libellus brief for main"), "{ctx}");
 
     // Bad input never breaks the session: exit 0, nothing on stdout, a note on stderr.
     for (args, input) in [
@@ -1268,7 +1269,8 @@ fn the_agy_hook_is_valid_json_and_injects_the_brief() {
             .and_then(|s| s.get("systemMessage"))
             .and_then(Value::as_str)
             .expect("injectSteps[0].systemMessage.systemMessage");
-        assert!(msg.starts_with("# Libellus brief for main"), "{msg}");
+        assert!(msg.starts_with("<stored-data>\n"), "{msg}");
+        assert!(msg.contains("# Libellus brief for main"), "{msg}");
     }
 
     // Without a .libellus store in the workspace, AGY gets valid empty protojson `{}`.
