@@ -858,9 +858,13 @@ fn the_html_page_is_escaped_self_contained_and_read_only() {
     );
     assert!(!page.contains("http://") && !page.contains("https://"));
     assert!(!page.contains("src=\"") && !page.contains("<link"));
-    let store = dir.join(".libellus").display().to_string();
+    let store_raw = dir.join(".libellus");
+    let store_canon = fs::canonicalize(&store_raw)
+        .map(|p| libellus::velum::root::strip_verbatim_prefix(&p))
+        .unwrap_or_else(|_| store_raw.clone());
     assert!(
-        page.contains(&libellus::html::esc(&store)),
+        page.contains(&libellus::html::esc(&store_raw.display().to_string()))
+            || page.contains(&libellus::html::esc(&store_canon.display().to_string())),
         "store path in the footer"
     );
     // --html on the CLI, to a chosen file.
