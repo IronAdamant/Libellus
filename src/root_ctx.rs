@@ -141,12 +141,18 @@ pub fn stop_before_ancestor(dir: &Path, allow_home_root: bool) -> bool {
 /// Compares two paths after stripping Windows verbatim prefixes and normalising
 /// separators (case-insensitive on Windows).
 pub fn same_dir(a: &Path, b: &Path) -> bool {
-    let na = root::normalize_separators(a);
-    let nb = root::normalize_separators(b);
-    let na = na.trim_end_matches('/');
-    let nb = nb.trim_end_matches('/');
+    let norm = |p: &Path| {
+        let resolved = fs::canonicalize(p)
+            .map(|c| root::strip_verbatim_prefix(&c))
+            .unwrap_or_else(|_| p.to_path_buf());
+        root::normalize_separators(&resolved)
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let na = norm(a);
+    let nb = norm(b);
     if cfg!(windows) {
-        na.eq_ignore_ascii_case(nb)
+        na.eq_ignore_ascii_case(&nb)
     } else {
         na == nb
     }
