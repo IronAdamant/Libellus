@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased (2026-12-26)
+
+### Added & Hardened (vNext Evolution, Velum v0.3.6 & Adversarial QA)
+- **Failure Inoculation Bridge, Privacy Guard & Shared Conventions:** Added structured failure-inoculation note promotion, privacy redaction across notes and board outputs, per-call `project_root` (refusing `$HOME`/system/drive-relative paths), compact-by-default MCP shaping (`verbose: true` opt-in), and 5-state `health` in `libellus ready --json`.
+- **MCP Framing & Embedded `Velum v0.3.6` (`src/velum/`, 22 files, `stamp=b273fbdd...`):** Extracts top-level primitive `"id"` from oversized (`>4 MiB`) MCP lines before returning `-32600`, rejects non-primitive `id` with `-32600` + `"id": null`, and passes `velum embed-check src/velum` at `Velum v0.3.6` (`291` tests).
+
 ## 1.11.0 (2026-12-18)
 
 - **Embedded Velum core subset.** Replaced `src/sigillum_core.rs` with the
