@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased (2026-12-28)
+
+### Fixed & Updated
+- **Store Corruption Warning Pinning & `Velum v0.3.7` (`ab9aa9a`):** Pinned store corruption warnings above the truncation budget in `src/brief.rs` (covered by `tests/c2_regressions.rs`) and synced embedded 22-file `src/velum/` (`root.rs`) to **`Velum v0.3.7`** (`stamp=26b6bf0e...`, **292/292** tests).
+- **Cross-OS Path Normalization & `Velum` Sync (`2bcbe5b`, `21c023f`, `02e0de3`):** Canonicalized `same_dir` and Windows 8.3 / macOS store paths in HTML footer tests and synced hardened `Velum v0.3.6` core modules.
+
 ## Unreleased (2026-12-26)
 
 ### Added & Hardened (vNext Evolution, Velum v0.3.6 & Adversarial QA)
