@@ -36,6 +36,12 @@ const MAX_ITEMS: usize = 50;
 const MAX_TEXT: usize = 8192;
 /// Most characters of the state note's body in the brief.
 const STATE_CHARS: usize = 500;
+/// Most characters of `context.body` in compact JSON briefs (the text section
+/// still shows up to `STATE_CHARS`).
+const COMPACT_CONTEXT_BODY_CHARS: usize = 160;
+/// Hard UTF-8 byte cap for `context.body` in compact JSON briefs so multibyte
+/// state bodies cannot starve warnings or `text`.
+const COMPACT_CONTEXT_BODY_BYTES: usize = 200;
 /// Most "Looks answered" lines in the text.
 const ANSWERED_LINES: usize = 3;
 /// Most open questions folded by likeness and checked against decisions;
@@ -171,6 +177,9 @@ pub fn run(a: &Args) -> Result<Value, String> {
         out = compose(&parts, shown, true);
     }
     let mut truncated = requested > MAX_ITEMS || shown < max || out.truncated;
+    let mut raw_text = out.text.clone();
+    raw_text.push_str(&out.next);
+    let full_localized_text = crate::tool::localize(&raw_text);
     let mut text = out.text.clone();
     if out.len() > text_budget {
         if compact.verbose || explicit_wide {
@@ -229,6 +238,7 @@ pub fn run(a: &Args) -> Result<Value, String> {
             Value::Array(warnings.iter().map(Value::str).collect()),
         ));
     }
+    let compact_mode = !compact.verbose && !explicit_wide;
     pairs.extend(vec![
         ("open_questions".to_string(), groups_json(open_groups)),
         (
@@ -244,7 +254,7 @@ pub fn run(a: &Args) -> Result<Value, String> {
         ("replaced_decisions".to_string(), notes_json(&replaced)),
         ("dead_ends".to_string(), notes_json(&dead_ends)),
         ("recent_findings".to_string(), notes_json(&findings)),
-        ("context".to_string(), view.context_json()),
+        ("context".to_string(), view.context_json(compact_mode)),
         (
             "costs".to_string(),
             Value::obj(vec![
@@ -330,12 +340,290 @@ pub fn run(a: &Args) -> Result<Value, String> {
     if compact.verbose || explicit_wide {
         Ok(reply)
     } else {
-        Ok(crate::compact_out::shape_value(
-            reply,
-            compact,
-            crate::compact_out::REPORT_MAX_BYTES,
-        ))
+        let cap = compact
+            .max_bytes
+            .unwrap_or(crate::compact_out::REPORT_MAX_BYTES);
+        Ok(shape_brief_reply(reply, &full_localized_text, compact, cap))
     }
+}
+
+/// Priority-aware compact shaper for `libellus brief` JSON envelopes.
+///
+/// Guarantees the serialized reply stays strictly `<= cap` bytes while
+/// protecting store-integrity diagnostics (`store_health`,
+/// `store_integrity_errors`, `warnings`, `board_error`, `ledger_error`) and
+/// the top `## Store warnings` prefix of `text`. Expendable structured JSON
+/// duplicates of `text` (`context.body`, `board`, note arrays, `costs.by_task`)
+/// are trimmed before `text` is ever shortened from the tail.
+fn shape_brief_reply(
+    mut reply: Value,
+    full_text: &str,
+    compact: crate::compact_out::CompactOpts,
+    cap: usize,
+) -> Value {
+    if reply.to_json().len() <= cap {
+        return reply;
+    }
+
+    let mut omitted = 0usize;
+    let mark = |v: &mut Value, n: usize| {
+        set_obj_key(v, "truncated", Value::Bool(true));
+        set_obj_key(v, "truncated_count", Value::uint(n.max(1) as u64));
+        set_obj_key(
+            v,
+            "verbose_hint",
+            Value::str(crate::compact_out::VERBOSE_HINT),
+        );
+    };
+    mark(&mut reply, 1);
+
+    // Phase A: clear `context.body` first so large state notes cannot starve
+    // `text` or store-corruption warnings.
+    if reply.to_json().len() > cap && clear_context_body(&mut reply) {
+        omitted += 1;
+        mark(&mut reply, omitted);
+        if reply.to_json().len() <= cap {
+            return reply;
+        }
+    }
+
+    // Phase B: trim structured JSON duplicates whose content is already in `text`.
+    for key in ["board", "looks_answered", "expired", "spend_watch"] {
+        if reply.to_json().len() <= cap {
+            return reply;
+        }
+        if remove_obj_key(&mut reply, key) {
+            omitted += 1;
+            mark(&mut reply, omitted);
+        }
+    }
+    while reply.to_json().len() > cap && pop_cost_task(&mut reply) {
+        omitted += 1;
+        mark(&mut reply, omitted);
+    }
+    while reply.to_json().len() > cap && pop_largest_note_array(&mut reply) {
+        omitted += 1;
+        mark(&mut reply, omitted);
+    }
+    if reply.to_json().len() <= cap {
+        return reply;
+    }
+
+    // Phase C: shorten `text` cleanly from the tail (whole lines) to fit the
+    // remaining budget, keeping `# Libellus brief` and `## Store warnings` at
+    // the top intact.
+    let warning_prefix = &full_text[..warning_prefix_end(full_text)];
+    let keeps_warnings = |v: &Value| {
+        warning_prefix.is_empty()
+            || v.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.starts_with(warning_prefix))
+    };
+    if fit_brief_text(&mut reply, full_text, cap) && keeps_warnings(&reply) {
+        omitted += 1;
+        mark(&mut reply, omitted);
+        if reply.to_json().len() <= cap {
+            return reply;
+        }
+        if fit_brief_text(&mut reply, full_text, cap)
+            && keeps_warnings(&reply)
+            && reply.to_json().len() <= cap
+        {
+            return reply;
+        }
+    }
+
+    // Phase D: when many long diagnostics saturate `cap`, clip individual
+    // diagnostic strings evenly rather than dropping distinct error entries,
+    // then re-fit `text` so the top warning prefix still fits.
+    for limit in [180usize, 120, 80] {
+        if clip_diagnostic_strings(&mut reply, limit) {
+            omitted += 1;
+            mark(&mut reply, omitted);
+        }
+        if fit_brief_text(&mut reply, full_text, cap)
+            && keeps_warnings(&reply)
+            && reply.to_json().len() <= cap
+        {
+            return reply;
+        }
+    }
+    if reply.to_json().len() <= cap {
+        return reply;
+    }
+
+    // Phase E: final safety net for extreme `--max-bytes` values.
+    crate::compact_out::shape_value(reply, compact, cap)
+}
+
+fn set_obj_key(val: &mut Value, key: &str, item: Value) {
+    if let Value::Object(pairs) = val {
+        if let Some((_, slot)) = pairs.iter_mut().find(|(k, _)| k == key) {
+            *slot = item;
+        } else {
+            pairs.push((key.to_string(), item));
+        }
+    }
+}
+
+fn remove_obj_key(val: &mut Value, key: &str) -> bool {
+    let Value::Object(pairs) = val else {
+        return false;
+    };
+    if let Some(pos) = pairs.iter().position(|(k, _)| k == key) {
+        pairs.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
+fn clear_context_body(val: &mut Value) -> bool {
+    let Value::Object(pairs) = val else {
+        return false;
+    };
+    let Some((_, Value::Object(ctx))) = pairs.iter_mut().find(|(k, _)| k == "context") else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some((_, Value::String(body))) = ctx.iter_mut().find(|(k, _)| k == "body") {
+        if !body.is_empty() {
+            body.clear();
+            changed = true;
+        }
+    }
+    if changed {
+        if let Some((_, slot)) = ctx.iter_mut().find(|(k, _)| k == "truncated") {
+            *slot = Value::Bool(true);
+        } else {
+            ctx.push(("truncated".to_string(), Value::Bool(true)));
+        }
+    }
+    changed
+}
+
+fn pop_cost_task(val: &mut Value) -> bool {
+    let Value::Object(pairs) = val else {
+        return false;
+    };
+    let Some((_, Value::Object(costs))) = pairs.iter_mut().find(|(k, _)| k == "costs") else {
+        return false;
+    };
+    let popped = match costs.iter_mut().find(|(k, _)| k == "by_task") {
+        Some((_, Value::Object(rows))) => rows.pop().is_some(),
+        _ => false,
+    };
+    if popped {
+        if let Some((_, slot)) = costs.iter_mut().find(|(k, _)| k == "by_task_omitted") {
+            let next = slot.as_u64().unwrap_or(0).saturating_add(1);
+            *slot = Value::uint(next);
+        }
+    }
+    popped
+}
+
+fn pop_largest_note_array(val: &mut Value) -> bool {
+    const NOTE_ARRAYS: &[&str] = &[
+        "open_questions",
+        "old_questions",
+        "recent_decisions",
+        "replaced_decisions",
+        "dead_ends",
+        "recent_findings",
+    ];
+    let Value::Object(pairs) = val else {
+        return false;
+    };
+    let best = pairs
+        .iter()
+        .enumerate()
+        .filter(|(_, (k, v))| {
+            NOTE_ARRAYS.contains(&k.as_str()) && v.as_array().is_some_and(|a| !a.is_empty())
+        })
+        .max_by_key(|(_, (_, v))| v.to_json().len())
+        .map(|(idx, _)| idx);
+    let Some(idx) = best else {
+        return false;
+    };
+    if let Value::Array(items) = &mut pairs[idx].1 {
+        items.pop().is_some()
+    } else {
+        false
+    }
+}
+
+fn warning_prefix_end(text: &str) -> usize {
+    if !text.contains("## Store warnings\n") {
+        return 0;
+    }
+    text.find("\n## Current state\n").unwrap_or(0)
+}
+
+fn fit_brief_text(reply: &mut Value, full_text: &str, cap: usize) -> bool {
+    set_obj_key(reply, "text", Value::String(String::new()));
+    if reply.to_json().len() > cap {
+        return false;
+    }
+    let mut lo = 0usize;
+    let mut hi = full_text.len();
+    let mut best = String::new();
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let opts = crate::compact_out::CompactOpts {
+            verbose: false,
+            max_bytes: Some(mid),
+        };
+        let candidate = if mid == full_text.len() {
+            full_text.to_string()
+        } else {
+            crate::compact_out::shape_text(full_text, opts, mid).text
+        };
+        set_obj_key(reply, "text", Value::String(candidate.clone()));
+        if reply.to_json().len() <= cap {
+            best = candidate;
+            if mid == full_text.len() {
+                break;
+            }
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    set_obj_key(reply, "text", Value::String(best));
+    true
+}
+
+fn clip_diagnostic_strings(reply: &mut Value, max_chars: usize) -> bool {
+    let Value::Object(pairs) = reply else {
+        return false;
+    };
+    let mut changed = false;
+    for (k, v) in pairs.iter_mut() {
+        match (k.as_str(), v) {
+            ("warnings" | "store_integrity_errors", Value::Array(items)) => {
+                for item in items.iter_mut() {
+                    if let Value::String(s) = item {
+                        let clipped = crate::fsx::clip(s, max_chars);
+                        if clipped.len() < s.len() {
+                            *s = clipped;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            ("board_error" | "ledger_error", Value::String(s)) => {
+                let clipped = crate::fsx::clip(s, max_chars);
+                if clipped.len() < s.len() {
+                    *s = clipped;
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
 }
 
 /// Everything the text is composed from, read once.
@@ -473,18 +761,27 @@ impl<'a> View<'a> {
             .collect()
     }
 
-    fn context_json(&self) -> Value {
+    fn context_json(&self, compact_mode: bool) -> Value {
         let State::Shown(note) = self.state else {
             return Value::Null;
         };
         let mut value = note_json(note);
-        let head = crate::text::head(&note.body, STATE_CHARS);
+        let char_cap = if compact_mode {
+            COMPACT_CONTEXT_BODY_CHARS
+        } else {
+            STATE_CHARS
+        };
+        let head = crate::text::head(&note.body, char_cap);
+        let mut body = crate::text::one_line(&head.kept);
+        let mut cut = head.left > 0;
+        if compact_mode && body.len() > COMPACT_CONTEXT_BODY_BYTES {
+            let end = crate::velum::compact::floor_char_boundary(&body, COMPACT_CONTEXT_BODY_BYTES);
+            body.truncate(end);
+            cut = true;
+        }
         if let Value::Object(pairs) = &mut value {
-            pairs.push((
-                "body".to_string(),
-                Value::String(crate::text::one_line(&head.kept)),
-            ));
-            if head.left > 0 {
+            pairs.push(("body".to_string(), Value::String(body)));
+            if cut {
                 pairs.push(("truncated".to_string(), Value::Bool(true)));
             }
             if let Some(d) = self.state_behind {
@@ -591,7 +888,40 @@ impl Composed {
 fn compose(p: &Parts, max: usize, shrunk: bool) -> Composed {
     let v = p.view;
     let mut truncated = false;
-    let mut text = format!("# Libellus brief for {}\n\n## Current state\n", p.agent);
+    let board_err = match p.board {
+        Some(Err(e)) => Some(e.as_str()),
+        _ => None,
+    };
+    let has_store_warnings =
+        !p.warnings.is_empty() || p.ledger_error.is_some() || board_err.is_some();
+    let mut text = format!("# Libellus brief for {}\n\n", p.agent);
+    if has_store_warnings {
+        text.push_str("## Store warnings\n");
+        let covered_by_ledger = |w: &str| {
+            p.ledger_error.is_some_and(|err| {
+                err == w || err.starts_with(w) || crate::fsx::clip(err, 300) == w
+            })
+        };
+        for warning in p.warnings {
+            if !covered_by_ledger(warning) {
+                text.push_str(&format!("Warning: {warning}\n"));
+            }
+        }
+        if let Some(err) = p.ledger_error {
+            text.push_str(&format!("Warning: Ledger: {err}\n"));
+        }
+        if let Some(err) = board_err {
+            let clipped = crate::fsx::clip(err, 300);
+            if !p.warnings.iter().any(|w| *w == clipped || w == err) {
+                text.push_str(&format!("Warning: Board: {clipped}\n"));
+            }
+        }
+        text.push('\n');
+    }
+    if let Some(line) = drifted_line(&v.drifted()) {
+        text.push_str(&format!("{line}\n\n"));
+    }
+    text.push_str("## Current state\n");
     match v.state {
         State::Shown(note) => {
             let overtaken = match v.later {
@@ -901,15 +1231,6 @@ fn compose(p: &Parts, max: usize, shrunk: bool) -> Composed {
     }
     for line in p.spend_watch {
         text.push_str(&format!("\nSpend: {line}\n"));
-    }
-    if let Some(line) = drifted_line(&v.drifted()) {
-        text.push_str(&format!("\n{line}\n"));
-    }
-    for warning in p.warnings {
-        text.push_str(&format!("\nWarning: {warning}\n"));
-    }
-    if let Some(err) = p.ledger_error {
-        text.push_str(&format!("\nLedger: {err}\n"));
     }
     if shrunk {
         text.push_str(&format!(
